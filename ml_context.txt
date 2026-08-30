@@ -1,0 +1,4521 @@
+
+============================================================
+FILE: .\python\ml\feature_engineering.py
+============================================================
+"""
+===============================================================================
+Project : Emirates Retail Group (ERG)
+File    : python/ml/feature_engineering.py
+Purpose : Build temporally valid customer-inactivity ML datasets
+===============================================================================
+
+Prediction unit:
+    One eligible customer at one prediction cutoff date.
+
+Target:
+    InactiveTarget = 1
+    if customer makes NO completed purchase during the future outcome window.
+
+Leakage rule:
+    All features use events on or before CutoffDate.
+    Target uses events strictly after CutoffDate.
+===============================================================================
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import logging
+
+import pandas as pd
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DATA_DIR = PROJECT_ROOT / "data" / "processed"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class SnapshotConfig:
+    name: str
+    cutoff_date: str
+    outcome_days: int = 180
+    min_history_days: int = 90
+
+
+# Replace these dates after confirming the actual dataset range.
+SNAPSHOTS = [
+    SnapshotConfig(
+        name="train",
+        cutoff_date="2024-06-30",
+        outcome_days=180,
+    ),
+    SnapshotConfig(
+        name="validation",
+        cutoff_date="2024-12-31",
+        outcome_days=180,
+    ),
+    SnapshotConfig(
+        name="test",
+        cutoff_date="2025-06-30",
+        outcome_days=180,
+    ),
+]
+
+
+def get_engine() -> Engine:
+    """
+    SQL Server connection.
+
+    Adjust server/driver if your local SQL Server configuration differs.
+    """
+
+    connection_url = (
+        "mssql+pyodbc://localhost/BusinessAnalyticsDB"
+        "?driver=ODBC+Driver+17+for+SQL+Server"
+        "&trusted_connection=yes"
+    )
+
+    return create_engine(
+        connection_url,
+        fast_executemany=True,
+        pool_pre_ping=True,
+    )
+
+
+FEATURE_QUERY = text(
+    """
+    DECLARE @CutoffDate DATE = :cutoff_date;
+    DECLARE @OutcomeDays INT = :outcome_days;
+    DECLARE @MinimumHistoryDays INT = :min_history_days;
+
+    /* ================================================================
+       1. Eligible customers
+
+       Requirements:
+       - Joined sufficiently before cutoff
+       - Has at least one completed purchase by cutoff
+       ================================================================ */
+
+    WITH EligibleCustomers AS
+    (
+        SELECT
+            customer.CustomerID,
+            customer.JoinDate,
+            customer.IsLoyaltyMember,
+            customer.LoyaltyJoinDate,
+            customer.AcquisitionChannel
+
+        FROM dbo.Customers AS customer
+
+        WHERE
+            customer.JoinDate <= DATEADD(
+                DAY,
+                -@MinimumHistoryDays,
+                @CutoffDate
+            )
+
+            AND EXISTS
+            (
+                SELECT 1
+                FROM dbo.Orders AS ord
+                WHERE
+                    ord.CustomerID = customer.CustomerID
+                    AND ord.OrderStatus = 'Completed'
+                    AND ord.OrderDateTime < DATEADD(
+                        DAY,
+                        1,
+                        @CutoffDate
+                    )
+            )
+    ),
+
+    /* ================================================================
+       2. Historical completed orders
+       ================================================================ */
+
+    HistoricalOrders AS
+    (
+        SELECT
+            ord.OrderID,
+            ord.CustomerID,
+            ord.OrderDateTime,
+            ord.ChannelID,
+
+            SUM(item.Quantity)
+                AS OrderUnits,
+
+            SUM(item.GrossSalesAmount)
+                AS OrderGrossSales,
+
+            SUM(item.DiscountAmount)
+                AS OrderDiscountAmount,
+
+            SUM(item.NetSalesAmount)
+                AS OrderRevenue,
+
+            SUM(item.GrossProfitAmount)
+                AS OrderGrossProfit,
+
+            MAX(
+                CASE
+                    WHEN item.DiscountAmount > 0 THEN 1
+                    ELSE 0
+                END
+            ) AS UsedDiscount
+
+        FROM dbo.Orders AS ord
+
+        INNER JOIN dbo.OrderItems AS item
+            ON ord.OrderID = item.OrderID
+
+        WHERE
+            ord.OrderStatus = 'Completed'
+
+            AND ord.OrderDateTime < DATEADD(
+                DAY,
+                1,
+                @CutoffDate
+            )
+
+        GROUP BY
+            ord.OrderID,
+            ord.CustomerID,
+            ord.OrderDateTime,
+            ord.ChannelID
+    ),
+
+    /* ================================================================
+       3. Order sequencing
+       ================================================================ */
+
+    HistoricalOrderSequence AS
+    (
+        SELECT
+            historicalOrder.*,
+
+            LAG(historicalOrder.OrderDateTime) OVER
+            (
+                PARTITION BY historicalOrder.CustomerID
+                ORDER BY
+                    historicalOrder.OrderDateTime,
+                    historicalOrder.OrderID
+            ) AS PreviousOrderDateTime,
+
+            ROW_NUMBER() OVER
+            (
+                PARTITION BY historicalOrder.CustomerID
+                ORDER BY
+                    historicalOrder.OrderDateTime DESC,
+                    historicalOrder.OrderID DESC
+            ) AS ReverseOrderSequence
+
+        FROM HistoricalOrders AS historicalOrder
+    ),
+
+    /* ================================================================
+       4. Customer commercial features
+       ================================================================ */
+
+    CustomerCommercialFeatures AS
+    (
+        SELECT
+            historicalOrder.CustomerID,
+
+            MIN(CAST(historicalOrder.OrderDateTime AS DATE))
+                AS FirstPurchaseDate,
+
+            MAX(CAST(historicalOrder.OrderDateTime AS DATE))
+                AS LastPurchaseDate,
+
+            DATEDIFF(
+                DAY,
+                MAX(CAST(historicalOrder.OrderDateTime AS DATE)),
+                @CutoffDate
+            ) AS RecencyDays,
+
+            MAX(
+                CASE
+                    WHEN historicalOrder.ReverseOrderSequence = 1
+                         AND historicalOrder.PreviousOrderDateTime IS NOT NULL
+                    THEN DATEDIFF(
+                        DAY,
+                        historicalOrder.PreviousOrderDateTime,
+                        historicalOrder.OrderDateTime
+                    )
+                END
+            ) AS DaysSincePreviousOrder,
+
+            COUNT(*)
+                AS LifetimeOrders,
+
+            SUM(
+                CASE
+                    WHEN historicalOrder.OrderDateTime
+                         >= DATEADD(DAY, -30, @CutoffDate)
+                    THEN 1 ELSE 0
+                END
+            ) AS OrdersLast30Days,
+
+            SUM(
+                CASE
+                    WHEN historicalOrder.OrderDateTime
+                         >= DATEADD(DAY, -90, @CutoffDate)
+                    THEN 1 ELSE 0
+                END
+            ) AS OrdersLast90Days,
+
+            SUM(
+                CASE
+                    WHEN historicalOrder.OrderDateTime
+                         >= DATEADD(DAY, -180, @CutoffDate)
+                    THEN 1 ELSE 0
+                END
+            ) AS OrdersLast180Days,
+
+            SUM(historicalOrder.OrderRevenue)
+                AS LifetimeRevenue,
+
+            SUM(
+                CASE
+                    WHEN historicalOrder.OrderDateTime
+                         >= DATEADD(DAY, -90, @CutoffDate)
+                    THEN historicalOrder.OrderRevenue
+                    ELSE 0
+                END
+            ) AS RevenueLast90Days,
+
+            SUM(
+                CASE
+                    WHEN historicalOrder.OrderDateTime
+                         >= DATEADD(DAY, -180, @CutoffDate)
+                    THEN historicalOrder.OrderRevenue
+                    ELSE 0
+                END
+            ) AS RevenueLast180Days,
+
+            SUM(historicalOrder.OrderGrossProfit)
+                AS LifetimeGrossProfit,
+
+            SUM(historicalOrder.OrderRevenue)
+            / NULLIF(COUNT(*), 0)
+                AS AverageOrderValue,
+
+            100.0 * SUM(historicalOrder.OrderGrossProfit)
+            / NULLIF(SUM(historicalOrder.OrderRevenue), 0)
+                AS AverageGrossMarginPct,
+
+            100.0 * SUM(historicalOrder.OrderDiscountAmount)
+            / NULLIF(SUM(historicalOrder.OrderGrossSales), 0)
+                AS AverageDiscountRatePct,
+
+            1.0 * SUM(historicalOrder.UsedDiscount)
+            / NULLIF(COUNT(*), 0)
+                AS DiscountedOrderShare,
+
+            COUNT(DISTINCT historicalOrder.ChannelID)
+                AS DistinctChannelsUsed
+
+        FROM HistoricalOrderSequence AS historicalOrder
+
+        GROUP BY historicalOrder.CustomerID
+    ),
+
+    /* ================================================================
+       5. Channel features
+       ================================================================ */
+
+    CustomerChannelFeatures AS
+    (
+        SELECT
+            historicalOrder.CustomerID,
+
+            1.0 * SUM(
+                CASE
+                    WHEN channel.ChannelName = 'E-commerce'
+                    THEN 1 ELSE 0
+                END
+            )
+            / NULLIF(COUNT(*), 0)
+                AS EcommerceOrderShare,
+
+            1.0 * SUM(
+                CASE
+                    WHEN channel.ChannelName <> 'E-commerce'
+                    THEN 1 ELSE 0
+                END
+            )
+            / NULLIF(COUNT(*), 0)
+                AS StoreOrderShare
+
+        FROM HistoricalOrders AS historicalOrder
+
+        INNER JOIN dbo.SalesChannels AS channel
+            ON historicalOrder.ChannelID = channel.ChannelID
+
+        GROUP BY historicalOrder.CustomerID
+    ),
+
+    /* ================================================================
+       6. Product diversity features
+       ================================================================ */
+
+    ProductFeatures AS
+    (
+        SELECT
+            ord.CustomerID,
+
+            COUNT(DISTINCT category.CategoryID)
+                AS CategoryDiversity,
+
+            COUNT(DISTINCT department.DepartmentID)
+                AS DepartmentDiversity,
+
+            1.0 * SUM(
+                CASE
+                    WHEN brand.BrandTier = 'Premium'
+                    THEN item.Quantity
+                    ELSE 0
+                END
+            )
+            / NULLIF(SUM(item.Quantity), 0)
+                AS PremiumProductShare
+
+        FROM dbo.Orders AS ord
+
+        INNER JOIN dbo.OrderItems AS item
+            ON ord.OrderID = item.OrderID
+
+        INNER JOIN dbo.Products AS product
+            ON item.ProductID = product.ProductID
+
+        INNER JOIN dbo.Brands AS brand
+            ON product.BrandID = brand.BrandID
+
+        INNER JOIN dbo.Subcategories AS subcategory
+            ON product.SubcategoryID = subcategory.SubcategoryID
+
+        INNER JOIN dbo.Categories AS category
+            ON subcategory.CategoryID = category.CategoryID
+
+        INNER JOIN dbo.Departments AS department
+            ON category.DepartmentID = department.DepartmentID
+
+        WHERE
+            ord.OrderStatus = 'Completed'
+            AND ord.OrderDateTime < DATEADD(
+                DAY,
+                1,
+                @CutoffDate
+            )
+
+        GROUP BY ord.CustomerID
+    ),
+
+    /* ================================================================
+       7. Historical returns
+
+       Only returns observed by cutoff are included.
+       ================================================================ */
+
+    HistoricalReturns AS
+    (
+        SELECT
+            ord.CustomerID,
+
+            SUM(ret.ReturnQuantity)
+                AS HistoricalReturnedUnits,
+
+            SUM(ret.RefundAmount)
+                AS HistoricalReturnedValue
+
+        FROM dbo.Returns AS ret
+
+        INNER JOIN dbo.OrderItems AS item
+            ON ret.OrderItemID = item.OrderItemID
+
+        INNER JOIN dbo.Orders AS ord
+            ON item.OrderID = ord.OrderID
+
+        WHERE
+            ord.OrderStatus = 'Completed'
+            AND ret.ReturnDate <= @CutoffDate
+
+        GROUP BY ord.CustomerID
+    ),
+
+    HistoricalSoldUnits AS
+    (
+        SELECT
+            ord.CustomerID,
+            SUM(item.Quantity) AS HistoricalSoldUnits
+
+        FROM dbo.Orders AS ord
+
+        INNER JOIN dbo.OrderItems AS item
+            ON ord.OrderID = item.OrderID
+
+        WHERE
+            ord.OrderStatus = 'Completed'
+            AND ord.OrderDateTime < DATEADD(
+                DAY,
+                1,
+                @CutoffDate
+            )
+
+        GROUP BY ord.CustomerID
+    ),
+
+    /* ================================================================
+       8. Historical delivery experience
+
+       Shipment outcomes are included only if delivery outcome was observed
+       by the cutoff.
+       ================================================================ */
+
+    DeliveryFeatures AS
+    (
+        SELECT
+            ord.CustomerID,
+
+            AVG(
+                CAST(
+                    DATEDIFF(
+                        DAY,
+                        shipment.ShippedDateTime,
+                        shipment.DeliveredDateTime
+                    )
+                    AS DECIMAL(18,4)
+                )
+            ) AS AverageDeliveryTimeDays,
+
+            1.0 * SUM(
+                CASE
+                    WHEN
+                        CAST(shipment.DeliveredDateTime AS DATE)
+                        > shipment.PromisedDeliveryDate
+                    THEN 1 ELSE 0
+                END
+            )
+            / NULLIF(COUNT(*), 0)
+                AS HistoricalDelayedDeliveryRate
+
+        FROM dbo.Shipments AS shipment
+
+        INNER JOIN dbo.Orders AS ord
+            ON shipment.OrderID = ord.OrderID
+
+        WHERE
+            ord.OrderStatus = 'Completed'
+
+            AND shipment.DeliveredDateTime IS NOT NULL
+
+            AND shipment.DeliveredDateTime < DATEADD(
+                DAY,
+                1,
+                @CutoffDate
+            )
+
+        GROUP BY ord.CustomerID
+    ),
+
+    /* ================================================================
+       9. Future target
+
+       Target = 1 when there is NO completed order after cutoff and within
+       the future outcome window.
+       ================================================================ */
+
+    FutureActivity AS
+    (
+        SELECT
+            ord.CustomerID,
+
+            COUNT(*) AS FutureCompletedOrders
+
+        FROM dbo.Orders AS ord
+
+        WHERE
+            ord.OrderStatus = 'Completed'
+
+            AND ord.OrderDateTime >= DATEADD(
+                DAY,
+                1,
+                @CutoffDate
+            )
+
+            AND ord.OrderDateTime < DATEADD(
+                DAY,
+                @OutcomeDays + 1,
+                @CutoffDate
+            )
+
+        GROUP BY ord.CustomerID
+    )
+
+    /* ================================================================
+       10. Final ML snapshot
+       ================================================================ */
+
+    SELECT
+        eligible.CustomerID,
+
+        @CutoffDate AS CutoffDate,
+
+        DATEADD(
+            DAY,
+            @OutcomeDays,
+            @CutoffDate
+        ) AS OutcomeEndDate,
+
+        commercial.RecencyDays,
+
+        COALESCE(
+            commercial.DaysSincePreviousOrder,
+            commercial.RecencyDays
+        ) AS DaysSincePreviousOrder,
+
+        commercial.LifetimeOrders,
+        commercial.OrdersLast30Days,
+        commercial.OrdersLast90Days,
+        commercial.OrdersLast180Days,
+
+        commercial.LifetimeRevenue,
+        commercial.RevenueLast90Days,
+        commercial.RevenueLast180Days,
+        commercial.AverageOrderValue,
+
+        commercial.LifetimeGrossProfit,
+        commercial.AverageGrossMarginPct,
+
+        DATEDIFF(
+            DAY,
+            eligible.JoinDate,
+            @CutoffDate
+        ) AS CustomerTenureDays,
+
+        eligible.IsLoyaltyMember,
+
+        CASE
+            WHEN
+                eligible.IsLoyaltyMember = 1
+                AND eligible.LoyaltyJoinDate IS NOT NULL
+                AND eligible.LoyaltyJoinDate <= @CutoffDate
+            THEN DATEDIFF(
+                DAY,
+                eligible.LoyaltyJoinDate,
+                @CutoffDate
+            )
+            ELSE 0
+        END AS LoyaltyTenureDays,
+
+        eligible.AcquisitionChannel,
+
+        commercial.AverageDiscountRatePct,
+        commercial.DiscountedOrderShare,
+
+        COALESCE(
+            returns.HistoricalReturnedUnits,
+            0
+        ) AS HistoricalReturnedUnits,
+
+        COALESCE(
+            returns.HistoricalReturnedValue,
+            0
+        ) AS HistoricalReturnedValue,
+
+        1.0 * COALESCE(
+            returns.HistoricalReturnedUnits,
+            0
+        )
+        / NULLIF(soldUnits.HistoricalSoldUnits, 0)
+            AS HistoricalReturnRate,
+
+        COALESCE(
+            channelFeatures.EcommerceOrderShare,
+            0
+        ) AS EcommerceOrderShare,
+
+        COALESCE(
+            channelFeatures.StoreOrderShare,
+            0
+        ) AS StoreOrderShare,
+
+        CASE
+            WHEN commercial.DistinctChannelsUsed > 1
+                THEN 1
+            ELSE 0
+        END AS OmnichannelFlag,
+
+        COALESCE(
+            productFeatures.CategoryDiversity,
+            0
+        ) AS CategoryDiversity,
+
+        COALESCE(
+            productFeatures.DepartmentDiversity,
+            0
+        ) AS DepartmentDiversity,
+
+        COALESCE(
+            productFeatures.PremiumProductShare,
+            0
+        ) AS PremiumProductShare,
+
+        COALESCE(
+            delivery.AverageDeliveryTimeDays,
+            0
+        ) AS AverageDeliveryTimeDays,
+
+        COALESCE(
+            delivery.HistoricalDelayedDeliveryRate,
+            0
+        ) AS HistoricalDelayedDeliveryRate,
+
+        CASE
+            WHEN COALESCE(
+                future.FutureCompletedOrders,
+                0
+            ) = 0
+                THEN 1
+            ELSE 0
+        END AS InactiveTarget
+
+    FROM EligibleCustomers AS eligible
+
+    INNER JOIN CustomerCommercialFeatures AS commercial
+        ON eligible.CustomerID = commercial.CustomerID
+
+    INNER JOIN HistoricalSoldUnits AS soldUnits
+        ON eligible.CustomerID = soldUnits.CustomerID
+
+    LEFT JOIN HistoricalReturns AS returns
+        ON eligible.CustomerID = returns.CustomerID
+
+    LEFT JOIN CustomerChannelFeatures AS channelFeatures
+        ON eligible.CustomerID = channelFeatures.CustomerID
+
+    LEFT JOIN ProductFeatures AS productFeatures
+        ON eligible.CustomerID = productFeatures.CustomerID
+
+    LEFT JOIN DeliveryFeatures AS delivery
+        ON eligible.CustomerID = delivery.CustomerID
+
+    LEFT JOIN FutureActivity AS future
+        ON eligible.CustomerID = future.CustomerID
+
+    ORDER BY eligible.CustomerID;
+    """
+)
+
+
+def build_snapshot(
+    engine: Engine,
+    config: SnapshotConfig,
+) -> pd.DataFrame:
+    """Build one temporally isolated customer snapshot."""
+
+    logger.info(
+        "Building %s snapshot | cutoff=%s | outcome=%s days",
+        config.name,
+        config.cutoff_date,
+        config.outcome_days,
+    )
+
+    with engine.connect() as connection:
+        df = pd.read_sql_query(
+            FEATURE_QUERY,
+            connection,
+            params={
+                "cutoff_date": config.cutoff_date,
+                "outcome_days": config.outcome_days,
+                "min_history_days": config.min_history_days,
+            },
+        )
+
+    if df.empty:
+        raise ValueError(
+            f"{config.name} snapshot produced zero eligible customers."
+        )
+
+    return df
+
+
+def validate_snapshot(
+    df: pd.DataFrame,
+    config: SnapshotConfig,
+) -> None:
+    """Run basic leakage and dataset-integrity checks."""
+
+    if df["CustomerID"].duplicated().any():
+        raise ValueError(
+            f"{config.name}: duplicate CustomerID detected."
+        )
+
+    if not df["InactiveTarget"].isin([0, 1]).all():
+        raise ValueError(
+            f"{config.name}: target contains invalid values."
+        )
+
+    if (df["RecencyDays"] < 0).any():
+        raise ValueError(
+            f"{config.name}: negative RecencyDays detected."
+        )
+
+    if (df["LifetimeOrders"] <= 0).any():
+        raise ValueError(
+            f"{config.name}: customer without historical purchase detected."
+        )
+
+    cutoff = pd.Timestamp(config.cutoff_date)
+
+    if not (pd.to_datetime(df["CutoffDate"]) == cutoff).all():
+        raise ValueError(
+            f"{config.name}: inconsistent cutoff dates."
+        )
+
+    target_rate = df["InactiveTarget"].mean()
+
+    logger.info(
+        "%s | customers=%s | inactive=%s | positive_rate=%.2f%%",
+        config.name,
+        len(df),
+        int(df["InactiveTarget"].sum()),
+        target_rate * 100,
+    )
+
+    if target_rate == 0 or target_rate == 1:
+        logger.warning(
+            "%s snapshot contains only one target class.",
+            config.name,
+        )
+
+
+def save_snapshot(
+    df: pd.DataFrame,
+    config: SnapshotConfig,
+) -> Path:
+    """Save snapshot as CSV."""
+
+    output_path = (
+        DATA_DIR
+        / f"customer_inactivity_{config.name}.csv"
+    )
+
+    df.to_csv(
+        output_path,
+        index=False,
+    )
+
+    logger.info(
+        "Saved %s",
+        output_path,
+    )
+
+    return output_path
+
+
+def build_all_snapshots() -> None:
+    """Create train, validation and test datasets."""
+
+    engine = get_engine()
+
+    datasets: dict[str, pd.DataFrame] = {}
+
+    try:
+        for config in SNAPSHOTS:
+            df = build_snapshot(
+                engine=engine,
+                config=config,
+            )
+
+            validate_snapshot(
+                df=df,
+                config=config,
+            )
+
+            save_snapshot(
+                df=df,
+                config=config,
+            )
+
+            datasets[config.name] = df
+
+    finally:
+        engine.dispose()
+
+    print("\nML DATASET SUMMARY")
+    print("=" * 70)
+
+    for name, df in datasets.items():
+        print(
+            f"{name:<12} "
+            f"rows={len(df):>8,} | "
+            f"inactive={df['InactiveTarget'].sum():>8,} | "
+            f"rate={df['InactiveTarget'].mean():>7.2%}"
+        )
+
+
+if __name__ == "__main__":
+    build_all_snapshots()
+
+============================================================
+FILE: .\python\ml\train.py
+============================================================
+"""
+===============================================================================
+Project : Emirates Retail Group (ERG)
+File    : python/ml/train.py
+Purpose : Train and select the Customer Inactivity Risk model
+===============================================================================
+
+Temporal Design
+---------------
+Train Cutoff:
+    2024-06-30
+
+Validation Cutoff:
+    2024-12-31
+
+Test Cutoff:
+    2025-06-30
+
+Outcome Window:
+    180 days
+
+Target
+------
+InactiveTarget = 1
+    Customer makes no completed purchase during the future 180-day window.
+
+InactiveTarget = 0
+    Customer makes at least one completed purchase during the future window.
+
+Model Selection
+---------------
+Models are selected using Validation PR-AUC.
+
+The Test dataset is loaded only for metadata / structural validation.
+It is NOT used for model selection or reported performance in this script.
+===============================================================================
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+
+from sklearn.metrics import (
+    accuracy_score,
+    average_precision_score,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
+
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import (
+    OneHotEncoder,
+    StandardScaler,
+)
+from sklearn.tree import DecisionTreeClassifier
+
+
+# =============================================================================
+# 1. PROJECT PATHS
+# =============================================================================
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+DATA_DIR = (
+    PROJECT_ROOT
+    / "data"
+    / "processed"
+)
+
+ARTIFACT_DIR = (
+    PROJECT_ROOT
+    / "models"
+    / "artifacts"
+)
+
+ARTIFACT_DIR.mkdir(
+    parents=True,
+    exist_ok=True,
+)
+
+
+TRAIN_PATH = (
+    DATA_DIR
+    / "customer_inactivity_train.csv"
+)
+
+VALIDATION_PATH = (
+    DATA_DIR
+    / "customer_inactivity_validation.csv"
+)
+
+TEST_PATH = (
+    DATA_DIR
+    / "customer_inactivity_test.csv"
+)
+
+
+MODEL_PATH = (
+    ARTIFACT_DIR
+    / "customer_inactivity_pipeline.joblib"
+)
+
+METADATA_PATH = (
+    ARTIFACT_DIR
+    / "customer_inactivity_metadata.json"
+)
+
+COMPARISON_PATH = (
+    ARTIFACT_DIR
+    / "customer_inactivity_model_comparison.csv"
+)
+
+
+# =============================================================================
+# 2. LOGGING
+# =============================================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format=(
+        "%(asctime)s | "
+        "%(levelname)s | "
+        "%(message)s"
+    ),
+)
+
+logger = logging.getLogger(__name__)
+
+
+# =============================================================================
+# 3. REPRODUCIBILITY / MODEL CONFIGURATION
+# =============================================================================
+
+RANDOM_STATE = 42
+
+MODEL_VERSION = "customer_inactivity_v1"
+
+MODEL_SELECTION_METRIC = "PR_AUC"
+
+DEFAULT_THRESHOLD = 0.50
+
+OUTCOME_DAYS = 180
+
+
+# =============================================================================
+# 4. TARGET / IDENTIFIERS
+# =============================================================================
+
+TARGET_COLUMN = "InactiveTarget"
+
+
+IDENTIFIER_COLUMNS = [
+    "CustomerID",
+    "CutoffDate",
+    "OutcomeEndDate",
+]
+
+
+# =============================================================================
+# 5. FEATURE DEFINITIONS
+#
+# Important:
+# IsLoyaltyMember is a binary numeric feature.
+# AcquisitionChannel is the only categorical feature currently used.
+# =============================================================================
+
+NUMERIC_FEATURES = [
+    # Recency
+    "RecencyDays",
+    "DaysSincePreviousOrder",
+
+    # Frequency
+    "LifetimeOrders",
+    "OrdersLast30Days",
+    "OrdersLast90Days",
+    "OrdersLast180Days",
+
+    # Monetary
+    "LifetimeRevenue",
+    "RevenueLast90Days",
+    "RevenueLast180Days",
+    "AverageOrderValue",
+
+    # Profitability
+    "LifetimeGrossProfit",
+    "AverageGrossMarginPct",
+
+    # Customer history
+    "CustomerTenureDays",
+    "IsLoyaltyMember",
+    "LoyaltyTenureDays",
+
+    # Discount behavior
+    "AverageDiscountRatePct",
+    "DiscountedOrderShare",
+
+    # Return behavior
+    "HistoricalReturnedUnits",
+    "HistoricalReturnedValue",
+    "HistoricalReturnRate",
+
+    # Channel behavior
+    "EcommerceOrderShare",
+    "StoreOrderShare",
+    "OmnichannelFlag",
+
+    # Product behavior
+    "CategoryDiversity",
+    "DepartmentDiversity",
+    "PremiumProductShare",
+
+    # Service experience
+    "AverageDeliveryTimeDays",
+    "HistoricalDelayedDeliveryRate",
+]
+
+
+CATEGORICAL_FEATURES = [
+    "AcquisitionChannel",
+]
+
+
+MODEL_FEATURES = (
+    NUMERIC_FEATURES
+    + CATEGORICAL_FEATURES
+)
+
+
+# =============================================================================
+# 6. DATA LOADING
+# =============================================================================
+
+def load_dataset(
+    path: Path,
+    dataset_name: str,
+) -> pd.DataFrame:
+    """
+    Load one temporal ML dataset and enforce stable feature dtypes.
+    """
+
+    if not path.exists():
+        raise FileNotFoundError(
+            f"{dataset_name} dataset not found:\n"
+            f"{path}\n\n"
+            "Run python/ml/feature_engineering.py first."
+        )
+
+    dataframe = pd.read_csv(path)
+
+    if dataframe.empty:
+        raise ValueError(
+            f"{dataset_name} dataset is empty."
+        )
+
+
+    # -------------------------------------------------------------------------
+    # Validate required columns
+    # -------------------------------------------------------------------------
+
+    required_columns = (
+        set(MODEL_FEATURES)
+        | set(IDENTIFIER_COLUMNS)
+        | {TARGET_COLUMN}
+    )
+
+    missing_columns = (
+        required_columns
+        - set(dataframe.columns)
+    )
+
+    if missing_columns:
+        raise ValueError(
+            f"{dataset_name} is missing required columns: "
+            f"{sorted(missing_columns)}"
+        )
+
+
+    # -------------------------------------------------------------------------
+    # Numeric dtype enforcement
+    # -------------------------------------------------------------------------
+
+    for column in NUMERIC_FEATURES:
+        dataframe[column] = pd.to_numeric(
+            dataframe[column],
+            errors="coerce",
+        )
+
+
+    # -------------------------------------------------------------------------
+    # Categorical dtype enforcement
+    #
+    # This prevents mixed numeric/string dtype problems inside sklearn.
+    # -------------------------------------------------------------------------
+
+    for column in CATEGORICAL_FEATURES:
+        dataframe[column] = (
+            dataframe[column]
+            .astype("string")
+            .fillna("Missing")
+            .astype(str)
+        )
+
+
+    # -------------------------------------------------------------------------
+    # Target enforcement
+    # -------------------------------------------------------------------------
+
+    dataframe[TARGET_COLUMN] = pd.to_numeric(
+        dataframe[TARGET_COLUMN],
+        errors="raise",
+    ).astype(int)
+
+
+    if not dataframe[
+        TARGET_COLUMN
+    ].isin([0, 1]).all():
+
+        raise ValueError(
+            f"{dataset_name}: "
+            "InactiveTarget contains values other than 0 and 1."
+        )
+
+
+    # -------------------------------------------------------------------------
+    # Date parsing
+    # -------------------------------------------------------------------------
+
+    for date_column in [
+        "CutoffDate",
+        "OutcomeEndDate",
+    ]:
+        dataframe[date_column] = pd.to_datetime(
+            dataframe[date_column],
+            errors="raise",
+        )
+
+
+    # -------------------------------------------------------------------------
+    # Dataset diagnostics
+    # -------------------------------------------------------------------------
+
+    logger.info(
+        "%s | rows=%s | positive_rate=%.2f%%",
+        dataset_name,
+        f"{len(dataframe):,}",
+        dataframe[TARGET_COLUMN].mean() * 100,
+    )
+
+    return dataframe
+
+
+def load_all_data() -> tuple[
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+]:
+    """Load Train, Validation and Test datasets."""
+
+    train = load_dataset(
+        TRAIN_PATH,
+        "Train",
+    )
+
+    validation = load_dataset(
+        VALIDATION_PATH,
+        "Validation",
+    )
+
+    test = load_dataset(
+        TEST_PATH,
+        "Test",
+    )
+
+    return (
+        train,
+        validation,
+        test,
+    )
+
+
+# =============================================================================
+# 7. DATASET INTEGRITY VALIDATION
+# =============================================================================
+
+def validate_dataset_integrity(
+    dataframe: pd.DataFrame,
+    dataset_name: str,
+) -> None:
+    """Validate customer snapshot integrity."""
+
+    if dataframe["CustomerID"].isna().any():
+        raise ValueError(
+            f"{dataset_name}: missing CustomerID detected."
+        )
+
+
+    if dataframe["CustomerID"].duplicated().any():
+        duplicate_count = int(
+            dataframe["CustomerID"]
+            .duplicated()
+            .sum()
+        )
+
+        raise ValueError(
+            f"{dataset_name}: "
+            f"{duplicate_count} duplicate CustomerID rows detected."
+        )
+
+
+    if (
+        dataframe["RecencyDays"]
+        .dropna()
+        .lt(0)
+        .any()
+    ):
+        raise ValueError(
+            f"{dataset_name}: negative RecencyDays detected."
+        )
+
+
+    if (
+        dataframe["LifetimeOrders"]
+        .dropna()
+        .le(0)
+        .any()
+    ):
+        raise ValueError(
+            f"{dataset_name}: "
+            "customer with zero historical orders detected."
+        )
+
+
+    if not dataframe[
+        TARGET_COLUMN
+    ].isin([0, 1]).all():
+
+        raise ValueError(
+            f"{dataset_name}: invalid target detected."
+        )
+
+
+    if dataframe[
+        TARGET_COLUMN
+    ].nunique() < 2:
+
+        raise ValueError(
+            f"{dataset_name}: "
+            "target contains only one class."
+        )
+
+
+# =============================================================================
+# 8. TEMPORAL DESIGN VALIDATION
+# =============================================================================
+
+def validate_temporal_design(
+    train: pd.DataFrame,
+    validation: pd.DataFrame,
+    test: pd.DataFrame,
+) -> None:
+    """
+    Verify:
+        Train cutoff < Validation cutoff < Test cutoff
+
+    Also ensure outcome windows do not extend beyond the dataset design.
+    """
+
+    train_cutoffs = (
+        train["CutoffDate"]
+        .drop_duplicates()
+    )
+
+    validation_cutoffs = (
+        validation["CutoffDate"]
+        .drop_duplicates()
+    )
+
+    test_cutoffs = (
+        test["CutoffDate"]
+        .drop_duplicates()
+    )
+
+
+    if len(train_cutoffs) != 1:
+        raise ValueError(
+            "Train must contain exactly one CutoffDate."
+        )
+
+    if len(validation_cutoffs) != 1:
+        raise ValueError(
+            "Validation must contain exactly one CutoffDate."
+        )
+
+    if len(test_cutoffs) != 1:
+        raise ValueError(
+            "Test must contain exactly one CutoffDate."
+        )
+
+
+    train_cutoff = train_cutoffs.iloc[0]
+    validation_cutoff = validation_cutoffs.iloc[0]
+    test_cutoff = test_cutoffs.iloc[0]
+
+
+    if not (
+        train_cutoff
+        < validation_cutoff
+        < test_cutoff
+    ):
+        raise ValueError(
+            "Temporal split is invalid. "
+            "Expected Train < Validation < Test."
+        )
+
+
+    logger.info(
+        "Temporal cutoffs | "
+        "Train=%s | Validation=%s | Test=%s",
+        train_cutoff.date(),
+        validation_cutoff.date(),
+        test_cutoff.date(),
+    )
+
+
+# =============================================================================
+# 9. FEATURE QUALITY REPORT
+# =============================================================================
+
+def report_feature_quality(
+    train: pd.DataFrame,
+) -> None:
+    """
+    Report missingness and basic feature quality.
+
+    Missing numeric features are handled by the pipeline using median imputation.
+    """
+
+    missing_rates = (
+        train[MODEL_FEATURES]
+        .isna()
+        .mean()
+        .sort_values(
+            ascending=False
+        )
+    )
+
+    missing_rates = missing_rates[
+        missing_rates > 0
+    ]
+
+    if len(missing_rates) > 0:
+        logger.info(
+            "Training feature missing rates:\n%s",
+            (
+                missing_rates
+                .mul(100)
+                .round(2)
+                .astype(str)
+                + "%"
+            ),
+        )
+    else:
+        logger.info(
+            "No missing values detected "
+            "in training model features."
+        )
+
+
+# =============================================================================
+# 10. PREPROCESSING
+# =============================================================================
+
+def build_preprocessor() -> ColumnTransformer:
+    """
+    Build train-fitted preprocessing.
+
+    Numeric:
+        Median imputation
+        Standard scaling
+
+    Categorical:
+        Missing-category replacement
+        One-Hot Encoding
+
+    Important:
+        Preprocessing is included inside each model Pipeline.
+    """
+
+    numeric_pipeline = Pipeline(
+        steps=[
+            (
+                "imputer",
+                SimpleImputer(
+                    strategy="median",
+                ),
+            ),
+            (
+                "scaler",
+                StandardScaler(),
+            ),
+        ]
+    )
+
+
+    categorical_pipeline = Pipeline(
+        steps=[
+            (
+                "imputer",
+                SimpleImputer(
+                    strategy="constant",
+                    fill_value="Missing",
+                ),
+            ),
+            (
+                "encoder",
+                OneHotEncoder(
+                    handle_unknown="ignore",
+                ),
+            ),
+        ]
+    )
+
+
+    preprocessor = ColumnTransformer(
+        transformers=[
+            (
+                "numeric",
+                numeric_pipeline,
+                NUMERIC_FEATURES,
+            ),
+
+            (
+                "categorical",
+                categorical_pipeline,
+                CATEGORICAL_FEATURES,
+            ),
+        ],
+        remainder="drop",
+    )
+
+    return preprocessor
+
+
+# =============================================================================
+# 11. CANDIDATE MODELS
+# =============================================================================
+
+def build_models() -> dict[
+    str,
+    Pipeline,
+]:
+    """
+    Build justified model candidates from the approved Model Card.
+    """
+
+    models = {
+        # ---------------------------------------------------------------------
+        # Logistic Regression
+        # ---------------------------------------------------------------------
+
+        "Logistic Regression": Pipeline(
+            steps=[
+                (
+                    "preprocessor",
+                    build_preprocessor(),
+                ),
+                (
+                    "model",
+                    LogisticRegression(
+                        max_iter=2000,
+                        class_weight="balanced",
+                        random_state=RANDOM_STATE,
+                    ),
+                ),
+            ]
+        ),
+
+
+        # ---------------------------------------------------------------------
+        # Decision Tree
+        # ---------------------------------------------------------------------
+
+        "Decision Tree": Pipeline(
+            steps=[
+                (
+                    "preprocessor",
+                    build_preprocessor(),
+                ),
+                (
+                    "model",
+                    DecisionTreeClassifier(
+                        max_depth=6,
+                        min_samples_leaf=25,
+                        class_weight="balanced",
+                        random_state=RANDOM_STATE,
+                    ),
+                ),
+            ]
+        ),
+
+
+        # ---------------------------------------------------------------------
+        # Random Forest
+        # ---------------------------------------------------------------------
+
+        "Random Forest": Pipeline(
+            steps=[
+                (
+                    "preprocessor",
+                    build_preprocessor(),
+                ),
+                (
+                    "model",
+                    RandomForestClassifier(
+                        n_estimators=400,
+                        max_depth=12,
+                        min_samples_leaf=10,
+                        max_features="sqrt",
+                        class_weight="balanced",
+                        n_jobs=-1,
+                        random_state=RANDOM_STATE,
+                    ),
+                ),
+            ]
+        ),
+    }
+
+    return models
+
+
+# =============================================================================
+# 12. METRIC CALCULATION
+# =============================================================================
+
+def calculate_metrics(
+    y_true: pd.Series | np.ndarray,
+    probabilities: np.ndarray,
+    threshold: float = DEFAULT_THRESHOLD,
+) -> dict[str, float]:
+    """Calculate classification metrics at a supplied threshold."""
+
+    predictions = (
+        probabilities >= threshold
+    ).astype(int)
+
+
+    accuracy = accuracy_score(
+        y_true,
+        predictions,
+    )
+
+
+    precision = precision_score(
+        y_true,
+        predictions,
+        zero_division=0,
+    )
+
+
+    recall = recall_score(
+        y_true,
+        predictions,
+        zero_division=0,
+    )
+
+
+    f1 = f1_score(
+        y_true,
+        predictions,
+        zero_division=0,
+    )
+
+
+    roc_auc = roc_auc_score(
+        y_true,
+        probabilities,
+    )
+
+
+    pr_auc = average_precision_score(
+        y_true,
+        probabilities,
+    )
+
+
+    return {
+        "Accuracy": float(accuracy),
+        "Precision": float(precision),
+        "Recall": float(recall),
+        "F1": float(f1),
+        "ROC_AUC": float(roc_auc),
+        "PR_AUC": float(pr_auc),
+    }
+
+
+# =============================================================================
+# 13. MAJORITY-CLASS BASELINE
+# =============================================================================
+
+def evaluate_majority_baseline(
+    y_train: pd.Series,
+    y_validation: pd.Series,
+) -> dict[str, float]:
+    """
+    Baseline 1:
+    Always predict the majority training class.
+    """
+
+    majority_class = int(
+        y_train.mode().iloc[0]
+    )
+
+
+    predictions = np.full(
+        shape=len(y_validation),
+        fill_value=majority_class,
+        dtype=int,
+    )
+
+
+    positive_rate = float(
+        y_validation.mean()
+    )
+
+
+    return {
+        "Accuracy": float(
+            accuracy_score(
+                y_validation,
+                predictions,
+            )
+        ),
+
+        "Precision": float(
+            precision_score(
+                y_validation,
+                predictions,
+                zero_division=0,
+            )
+        ),
+
+        "Recall": float(
+            recall_score(
+                y_validation,
+                predictions,
+                zero_division=0,
+            )
+        ),
+
+        "F1": float(
+            f1_score(
+                y_validation,
+                predictions,
+                zero_division=0,
+            )
+        ),
+
+        # Non-informative ranking baseline
+        "ROC_AUC": 0.50,
+
+        # Expected AP of random ranking is positive-class prevalence
+        "PR_AUC": positive_rate,
+    }
+
+
+# =============================================================================
+# 14. RECENCY BUSINESS-RULE BASELINE
+# =============================================================================
+
+def evaluate_recency_baseline(
+    train: pd.DataFrame,
+    validation: pd.DataFrame,
+) -> dict[str, float]:
+    """
+    Baseline 2:
+    Higher historical recency implies higher inactivity risk.
+
+    Scaling parameters are derived from TRAIN only to avoid validation leakage.
+    """
+
+    training_recency = (
+        train["RecencyDays"]
+        .astype(float)
+    )
+
+    minimum_recency = float(
+        training_recency.min()
+    )
+
+    maximum_recency = float(
+        training_recency.max()
+    )
+
+
+    validation_recency = (
+        validation["RecencyDays"]
+        .astype(float)
+        .to_numpy()
+    )
+
+
+    denominator = (
+        maximum_recency
+        - minimum_recency
+    )
+
+
+    if denominator <= 0:
+        probabilities = np.full(
+            len(validation),
+            0.5,
+            dtype=float,
+        )
+
+    else:
+        probabilities = (
+            validation_recency
+            - minimum_recency
+        ) / denominator
+
+        probabilities = np.clip(
+            probabilities,
+            0.0,
+            1.0,
+        )
+
+
+    return calculate_metrics(
+        y_true=validation[TARGET_COLUMN],
+        probabilities=probabilities,
+        threshold=DEFAULT_THRESHOLD,
+    )
+
+
+# =============================================================================
+# 15. TRAIN CANDIDATE MODELS
+# =============================================================================
+
+def train_candidates(
+    train: pd.DataFrame,
+    validation: pd.DataFrame,
+) -> tuple[
+    dict[str, Pipeline],
+    pd.DataFrame,
+]:
+    """
+    Train ML candidates on Train and evaluate only on Validation.
+    """
+
+    X_train = train[
+        MODEL_FEATURES
+    ].copy()
+
+    y_train = train[
+        TARGET_COLUMN
+    ].copy()
+
+
+    X_validation = validation[
+        MODEL_FEATURES
+    ].copy()
+
+    y_validation = validation[
+        TARGET_COLUMN
+    ].copy()
+
+
+    model_results: list[
+        dict[str, float | str]
+    ] = []
+
+
+    # =========================================================================
+    # Majority Baseline
+    # =========================================================================
+
+    logger.info(
+        "Evaluating Majority Baseline..."
+    )
+
+    majority_metrics = (
+        evaluate_majority_baseline(
+            y_train=y_train,
+            y_validation=y_validation,
+        )
+    )
+
+    model_results.append(
+        {
+            "Model": "Majority Baseline",
+            **majority_metrics,
+        }
+    )
+
+
+    # =========================================================================
+    # Recency Business Rule
+    # =========================================================================
+
+    logger.info(
+        "Evaluating Recency Rule Baseline..."
+    )
+
+    recency_metrics = (
+        evaluate_recency_baseline(
+            train=train,
+            validation=validation,
+        )
+    )
+
+    model_results.append(
+        {
+            "Model": "Recency Rule Baseline",
+            **recency_metrics,
+        }
+    )
+
+
+    # =========================================================================
+    # Machine Learning Models
+    # =========================================================================
+
+    candidate_models = build_models()
+
+    trained_models: dict[
+        str,
+        Pipeline,
+    ] = {}
+
+
+    for (
+        model_name,
+        pipeline,
+    ) in candidate_models.items():
+
+        logger.info(
+            "Training %s...",
+            model_name,
+        )
+
+
+        pipeline.fit(
+            X_train,
+            y_train,
+        )
+
+
+        validation_probabilities = (
+            pipeline.predict_proba(
+                X_validation
+            )[:, 1]
+        )
+
+
+        metrics = calculate_metrics(
+            y_true=y_validation,
+            probabilities=validation_probabilities,
+            threshold=DEFAULT_THRESHOLD,
+        )
+
+
+        model_results.append(
+            {
+                "Model": model_name,
+                **metrics,
+            }
+        )
+
+
+        trained_models[
+            model_name
+        ] = pipeline
+
+
+        logger.info(
+            "%s | "
+            "PR-AUC=%.4f | "
+            "ROC-AUC=%.4f | "
+            "Precision=%.4f | "
+            "Recall=%.4f | "
+            "F1=%.4f",
+            model_name,
+            metrics["PR_AUC"],
+            metrics["ROC_AUC"],
+            metrics["Precision"],
+            metrics["Recall"],
+            metrics["F1"],
+        )
+
+
+    comparison = pd.DataFrame(
+        model_results
+    )
+
+
+    comparison = (
+        comparison
+        .sort_values(
+            by=MODEL_SELECTION_METRIC,
+            ascending=False,
+        )
+        .reset_index(drop=True)
+    )
+
+
+    return (
+        trained_models,
+        comparison,
+    )
+
+
+# =============================================================================
+# 16. SELECT BEST ML MODEL
+# =============================================================================
+
+def select_best_model(
+    trained_models: dict[
+        str,
+        Pipeline,
+    ],
+    comparison: pd.DataFrame,
+) -> tuple[
+    str,
+    Pipeline,
+]:
+    """
+    Select the best trained ML candidate using Validation PR-AUC.
+
+    Baselines are retained for comparison but cannot become the deployable
+    pipeline artifact.
+    """
+
+    eligible_results = comparison[
+        comparison["Model"].isin(
+            trained_models.keys()
+        )
+    ].copy()
+
+
+    if eligible_results.empty:
+        raise RuntimeError(
+            "No trained machine-learning models are available."
+        )
+
+
+    eligible_results = (
+        eligible_results
+        .sort_values(
+            MODEL_SELECTION_METRIC,
+            ascending=False,
+        )
+        .reset_index(drop=True)
+    )
+
+
+    best_model_name = str(
+        eligible_results.loc[
+            0,
+            "Model",
+        ]
+    )
+
+
+    best_model = trained_models[
+        best_model_name
+    ]
+
+
+    logger.info(
+        "Selected model using Validation %s: %s",
+        MODEL_SELECTION_METRIC,
+        best_model_name,
+    )
+
+
+    return (
+        best_model_name,
+        best_model,
+    )
+
+
+# =============================================================================
+# 17. ARTIFACT SAVING
+# =============================================================================
+
+def save_artifacts(
+    selected_model_name: str,
+    selected_model: Pipeline,
+    comparison: pd.DataFrame,
+    train: pd.DataFrame,
+    validation: pd.DataFrame,
+    test: pd.DataFrame,
+) -> None:
+    """
+    Persist model pipeline, comparison results and metadata.
+
+    The model artifact contains preprocessing + classifier.
+    """
+
+    # -------------------------------------------------------------------------
+    # Pipeline
+    # -------------------------------------------------------------------------
+
+    joblib.dump(
+        selected_model,
+        MODEL_PATH,
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Validation comparison
+    # -------------------------------------------------------------------------
+
+    comparison.to_csv(
+        COMPARISON_PATH,
+        index=False,
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Cutoff metadata
+    # -------------------------------------------------------------------------
+
+    train_cutoff = (
+        train["CutoffDate"]
+        .iloc[0]
+    )
+
+    validation_cutoff = (
+        validation["CutoffDate"]
+        .iloc[0]
+    )
+
+    test_cutoff = (
+        test["CutoffDate"]
+        .iloc[0]
+    )
+
+
+    train_outcome_end = (
+        train["OutcomeEndDate"]
+        .iloc[0]
+    )
+
+    validation_outcome_end = (
+        validation["OutcomeEndDate"]
+        .iloc[0]
+    )
+
+    test_outcome_end = (
+        test["OutcomeEndDate"]
+        .iloc[0]
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Selected model validation metrics
+    # -------------------------------------------------------------------------
+
+    selected_row = comparison[
+        comparison["Model"]
+        == selected_model_name
+    ].iloc[0]
+
+
+    selected_validation_metrics = {
+        "accuracy": float(
+            selected_row["Accuracy"]
+        ),
+
+        "precision": float(
+            selected_row["Precision"]
+        ),
+
+        "recall": float(
+            selected_row["Recall"]
+        ),
+
+        "f1": float(
+            selected_row["F1"]
+        ),
+
+        "roc_auc": float(
+            selected_row["ROC_AUC"]
+        ),
+
+        "pr_auc": float(
+            selected_row["PR_AUC"]
+        ),
+    }
+
+
+    metadata = {
+        "project": (
+            "Emirates Retail Group (ERG)"
+        ),
+
+        "model_version": MODEL_VERSION,
+
+        "model_name": (
+            selected_model_name
+        ),
+
+        "training_timestamp_utc": (
+            datetime.now(
+                timezone.utc
+            ).isoformat()
+        ),
+
+        "random_state": RANDOM_STATE,
+
+        "target_column": TARGET_COLUMN,
+
+        "target_definition": (
+            "InactiveTarget = 1 when an eligible customer "
+            "makes no completed purchase during the future "
+            "180-day outcome window."
+        ),
+
+        "outcome_days": OUTCOME_DAYS,
+
+        "model_selection_metric": (
+            MODEL_SELECTION_METRIC
+        ),
+
+        "default_training_threshold": (
+            DEFAULT_THRESHOLD
+        ),
+
+        "train_cutoff": (
+            train_cutoff.date().isoformat()
+        ),
+
+        "train_outcome_end": (
+            train_outcome_end.date().isoformat()
+        ),
+
+        "validation_cutoff": (
+            validation_cutoff.date().isoformat()
+        ),
+
+        "validation_outcome_end": (
+            validation_outcome_end.date().isoformat()
+        ),
+
+        "test_cutoff": (
+            test_cutoff.date().isoformat()
+        ),
+
+        "test_outcome_end": (
+            test_outcome_end.date().isoformat()
+        ),
+
+        "train_rows": int(
+            len(train)
+        ),
+
+        "validation_rows": int(
+            len(validation)
+        ),
+
+        "test_rows": int(
+            len(test)
+        ),
+
+        "train_positive_rate": float(
+            train[
+                TARGET_COLUMN
+            ].mean()
+        ),
+
+        "validation_positive_rate": float(
+            validation[
+                TARGET_COLUMN
+            ].mean()
+        ),
+
+        "test_positive_rate": float(
+            test[
+                TARGET_COLUMN
+            ].mean()
+        ),
+
+        "numeric_features": (
+            NUMERIC_FEATURES
+        ),
+
+        "categorical_features": (
+            CATEGORICAL_FEATURES
+        ),
+
+        "all_model_features": (
+            MODEL_FEATURES
+        ),
+
+        "selected_model_validation_metrics": (
+            selected_validation_metrics
+        ),
+
+        "test_used_for_model_selection": False,
+
+        # Filled later by evaluate.py
+        "selected_threshold": None,
+
+        "threshold_selection_strategy": None,
+
+        "final_test_metrics": None,
+    }
+
+
+    with open(
+        METADATA_PATH,
+        "w",
+        encoding="utf-8",
+    ) as metadata_file:
+
+        json.dump(
+            metadata,
+            metadata_file,
+            indent=4,
+        )
+
+
+    logger.info(
+        "Model pipeline saved: %s",
+        MODEL_PATH,
+    )
+
+    logger.info(
+        "Model comparison saved: %s",
+        COMPARISON_PATH,
+    )
+
+    logger.info(
+        "Model metadata saved: %s",
+        METADATA_PATH,
+    )
+
+
+# =============================================================================
+# 18. PRINT MODEL COMPARISON
+# =============================================================================
+
+def print_model_comparison(
+    comparison: pd.DataFrame,
+) -> None:
+    """Print readable validation model comparison."""
+
+    print("\n")
+    print("=" * 100)
+
+    print(
+        "VALIDATION MODEL COMPARISON"
+    )
+
+    print("=" * 100)
+
+
+    print(
+        comparison.to_string(
+            index=False,
+            float_format=lambda value: (
+                f"{value:.4f}"
+            ),
+        )
+    )
+
+
+    print("=" * 100)
+
+
+# =============================================================================
+# 19. MAIN TRAINING WORKFLOW
+# =============================================================================
+
+def main() -> None:
+    """Run model training and validation selection."""
+
+    # -------------------------------------------------------------------------
+    # Load data
+    # -------------------------------------------------------------------------
+
+    train, validation, test = (
+        load_all_data()
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Validate datasets
+    # -------------------------------------------------------------------------
+
+    validate_dataset_integrity(
+        train,
+        "Train",
+    )
+
+    validate_dataset_integrity(
+        validation,
+        "Validation",
+    )
+
+    validate_dataset_integrity(
+        test,
+        "Test",
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Validate temporal design
+    # -------------------------------------------------------------------------
+
+    validate_temporal_design(
+        train=train,
+        validation=validation,
+        test=test,
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Feature diagnostics
+    # -------------------------------------------------------------------------
+
+    report_feature_quality(
+        train
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Target distribution
+    # -------------------------------------------------------------------------
+
+    logger.info(
+        "Train target distribution:\n%s",
+        (
+            train[
+                TARGET_COLUMN
+            ]
+            .value_counts(
+                normalize=True
+            )
+            .sort_index()
+        ),
+    )
+
+
+    logger.info(
+        "Validation target distribution:\n%s",
+        (
+            validation[
+                TARGET_COLUMN
+            ]
+            .value_counts(
+                normalize=True
+            )
+            .sort_index()
+        ),
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Train candidates
+    # -------------------------------------------------------------------------
+
+    (
+        trained_models,
+        comparison,
+    ) = train_candidates(
+        train=train,
+        validation=validation,
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Print comparison
+    # -------------------------------------------------------------------------
+
+    print_model_comparison(
+        comparison
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Select best model
+    # -------------------------------------------------------------------------
+
+    (
+        selected_model_name,
+        selected_model,
+    ) = select_best_model(
+        trained_models=trained_models,
+        comparison=comparison,
+    )
+
+
+    print("\nSelected Model")
+    print("-" * 50)
+    print(selected_model_name)
+
+
+    print(
+        "\nSelection Metric"
+    )
+
+    print("-" * 50)
+    print(
+        f"Validation {MODEL_SELECTION_METRIC}"
+    )
+
+
+    print(
+        "\nTest Status"
+    )
+
+    print("-" * 50)
+
+    print(
+        "Test labels were NOT used for model selection."
+    )
+
+    print(
+        "Threshold selection and final test evaluation "
+        "will be performed in evaluate.py."
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Save artifacts
+    # -------------------------------------------------------------------------
+
+    save_artifacts(
+        selected_model_name=selected_model_name,
+        selected_model=selected_model,
+        comparison=comparison,
+        train=train,
+        validation=validation,
+        test=test,
+    )
+
+
+    print("\n")
+    print("=" * 100)
+    print("TRAINING COMPLETE")
+    print("=" * 100)
+
+    print(
+        f"Selected Model : {selected_model_name}"
+    )
+
+    print(
+        f"Model Artifact : {MODEL_PATH}"
+    )
+
+    print(
+        f"Metadata       : {METADATA_PATH}"
+    )
+
+    print(
+        f"Comparison     : {COMPARISON_PATH}"
+    )
+
+    print("=" * 100)
+
+
+# =============================================================================
+# 20. ENTRY POINT
+# =============================================================================
+
+if __name__ == "__main__":
+    main()
+
+============================================================
+FILE: .\python\ml\evaluate.py
+============================================================
+"""
+===============================================================================
+Project : Emirates Retail Group (ERG)
+File    : python/ml/evaluate.py
+Purpose : Threshold selection and final Customer Inactivity model evaluation
+===============================================================================
+
+Workflow
+--------
+1. Load the selected model pipeline.
+2. Load Validation and Test snapshots.
+3. Select threshold using Validation only.
+4. Freeze the selected threshold.
+5. Evaluate the Test set once.
+6. Calculate:
+   - Accuracy
+   - Precision
+   - Recall
+   - F1
+   - ROC-AUC
+   - PR-AUC
+   - Brier Score
+   - Confusion Matrix
+7. Create calibration and threshold analysis.
+8. Extract Logistic Regression coefficients.
+9. Create customer risk bands.
+10. Save test predictions, metrics and updated metadata.
+
+Important
+---------
+The Test set is never used for threshold selection.
+===============================================================================
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+
+from sklearn.metrics import (
+    accuracy_score,
+    average_precision_score,
+    brier_score_loss,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
+
+from sklearn.calibration import calibration_curve
+
+
+# =============================================================================
+# 1. PATHS
+# =============================================================================
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+DATA_DIR = (
+    PROJECT_ROOT
+    / "data"
+    / "processed"
+)
+
+ARTIFACT_DIR = (
+    PROJECT_ROOT
+    / "models"
+    / "artifacts"
+)
+
+ARTIFACT_DIR.mkdir(
+    parents=True,
+    exist_ok=True,
+)
+
+
+VALIDATION_PATH = (
+    DATA_DIR
+    / "customer_inactivity_validation.csv"
+)
+
+TEST_PATH = (
+    DATA_DIR
+    / "customer_inactivity_test.csv"
+)
+
+MODEL_PATH = (
+    ARTIFACT_DIR
+    / "customer_inactivity_pipeline.joblib"
+)
+
+METADATA_PATH = (
+    ARTIFACT_DIR
+    / "customer_inactivity_metadata.json"
+)
+
+
+THRESHOLD_ANALYSIS_PATH = (
+    ARTIFACT_DIR
+    / "customer_inactivity_threshold_analysis.csv"
+)
+
+TEST_METRICS_PATH = (
+    ARTIFACT_DIR
+    / "customer_inactivity_test_metrics.json"
+)
+
+TEST_PREDICTIONS_PATH = (
+    ARTIFACT_DIR
+    / "customer_inactivity_test_predictions.csv"
+)
+
+FEATURE_IMPORTANCE_PATH = (
+    ARTIFACT_DIR
+    / "customer_inactivity_feature_importance.csv"
+)
+
+CALIBRATION_PATH = (
+    ARTIFACT_DIR
+    / "customer_inactivity_calibration.csv"
+)
+
+RISK_BAND_PATH = (
+    ARTIFACT_DIR
+    / "customer_inactivity_risk_band_summary.csv"
+)
+
+
+# =============================================================================
+# 2. CONFIG
+# =============================================================================
+
+TARGET_COLUMN = "InactiveTarget"
+
+IDENTIFIER_COLUMNS = [
+    "CustomerID",
+    "CutoffDate",
+    "OutcomeEndDate",
+]
+
+THRESHOLD_SELECTION_STRATEGY = (
+    "Maximum Validation F1"
+)
+
+
+# =============================================================================
+# 3. LOGGING
+# =============================================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format=(
+        "%(asctime)s | "
+        "%(levelname)s | "
+        "%(message)s"
+    ),
+)
+
+logger = logging.getLogger(__name__)
+
+
+# =============================================================================
+# 4. LOAD ARTIFACTS
+# =============================================================================
+
+def load_artifacts():
+    """Load trained pipeline and metadata."""
+
+    if not MODEL_PATH.exists():
+        raise FileNotFoundError(
+            f"Model artifact not found: {MODEL_PATH}\n"
+            "Run train.py first."
+        )
+
+    if not METADATA_PATH.exists():
+        raise FileNotFoundError(
+            f"Metadata not found: {METADATA_PATH}"
+        )
+
+    model = joblib.load(
+        MODEL_PATH
+    )
+
+    with open(
+        METADATA_PATH,
+        "r",
+        encoding="utf-8",
+    ) as file:
+        metadata = json.load(file)
+
+    return model, metadata
+
+
+# =============================================================================
+# 5. LOAD DATA
+# =============================================================================
+
+def load_dataset(
+    path: Path,
+    dataset_name: str,
+    model_features: list[str],
+) -> pd.DataFrame:
+    """Load and validate evaluation dataset."""
+
+    if not path.exists():
+        raise FileNotFoundError(
+            f"{dataset_name} dataset not found: {path}"
+        )
+
+    dataframe = pd.read_csv(path)
+
+    required_columns = (
+        set(model_features)
+        | set(IDENTIFIER_COLUMNS)
+        | {TARGET_COLUMN}
+    )
+
+    missing_columns = (
+        required_columns
+        - set(dataframe.columns)
+    )
+
+    if missing_columns:
+        raise ValueError(
+            f"{dataset_name} missing columns: "
+            f"{sorted(missing_columns)}"
+        )
+
+    dataframe[TARGET_COLUMN] = pd.to_numeric(
+        dataframe[TARGET_COLUMN],
+        errors="raise",
+    ).astype(int)
+
+    return dataframe
+
+
+# =============================================================================
+# 6. METRICS
+# =============================================================================
+
+def calculate_metrics(
+    y_true,
+    probabilities,
+    threshold: float,
+) -> dict:
+    """Calculate classification metrics."""
+
+    predictions = (
+        probabilities >= threshold
+    ).astype(int)
+
+    tn, fp, fn, tp = confusion_matrix(
+        y_true,
+        predictions,
+        labels=[0, 1],
+    ).ravel()
+
+    return {
+        "threshold": float(threshold),
+
+        "accuracy": float(
+            accuracy_score(
+                y_true,
+                predictions,
+            )
+        ),
+
+        "precision": float(
+            precision_score(
+                y_true,
+                predictions,
+                zero_division=0,
+            )
+        ),
+
+        "recall": float(
+            recall_score(
+                y_true,
+                predictions,
+                zero_division=0,
+            )
+        ),
+
+        "f1": float(
+            f1_score(
+                y_true,
+                predictions,
+                zero_division=0,
+            )
+        ),
+
+        "roc_auc": float(
+            roc_auc_score(
+                y_true,
+                probabilities,
+            )
+        ),
+
+        "pr_auc": float(
+            average_precision_score(
+                y_true,
+                probabilities,
+            )
+        ),
+
+        "brier_score": float(
+            brier_score_loss(
+                y_true,
+                probabilities,
+            )
+        ),
+
+        "true_negative": int(tn),
+        "false_positive": int(fp),
+        "false_negative": int(fn),
+        "true_positive": int(tp),
+    }
+
+
+# =============================================================================
+# 7. THRESHOLD ANALYSIS
+# =============================================================================
+
+def analyze_thresholds(
+    y_true,
+    probabilities,
+) -> pd.DataFrame:
+    """
+    Evaluate many thresholds using Validation only.
+
+    Threshold range:
+        0.05 -> 0.95
+    """
+
+    rows = []
+
+    thresholds = np.arange(
+        0.05,
+        0.951,
+        0.01,
+    )
+
+    for threshold in thresholds:
+
+        predictions = (
+            probabilities >= threshold
+        ).astype(int)
+
+        tn, fp, fn, tp = confusion_matrix(
+            y_true,
+            predictions,
+            labels=[0, 1],
+        ).ravel()
+
+        precision = precision_score(
+            y_true,
+            predictions,
+            zero_division=0,
+        )
+
+        recall = recall_score(
+            y_true,
+            predictions,
+            zero_division=0,
+        )
+
+        f1 = f1_score(
+            y_true,
+            predictions,
+            zero_division=0,
+        )
+
+        rows.append(
+            {
+                "Threshold": round(
+                    float(threshold),
+                    2,
+                ),
+
+                "Precision": float(
+                    precision
+                ),
+
+                "Recall": float(
+                    recall
+                ),
+
+                "F1": float(
+                    f1
+                ),
+
+                "TrueNegative": int(tn),
+                "FalsePositive": int(fp),
+                "FalseNegative": int(fn),
+                "TruePositive": int(tp),
+
+                "CustomersFlagged": int(
+                    predictions.sum()
+                ),
+
+                "FlaggedCustomerPct": float(
+                    predictions.mean()
+                ),
+            }
+        )
+
+    return pd.DataFrame(rows)
+
+
+def select_threshold(
+    threshold_analysis: pd.DataFrame,
+) -> float:
+    """
+    Select threshold that maximizes Validation F1.
+
+    Tie-breakers:
+    1. Higher Recall
+    2. Higher Precision
+    3. Higher threshold
+    """
+
+    ranked = (
+        threshold_analysis
+        .sort_values(
+            by=[
+                "F1",
+                "Recall",
+                "Precision",
+                "Threshold",
+            ],
+            ascending=[
+                False,
+                False,
+                False,
+                False,
+            ],
+        )
+        .reset_index(drop=True)
+    )
+
+    return float(
+        ranked.loc[
+            0,
+            "Threshold",
+        ]
+    )
+
+
+# =============================================================================
+# 8. CALIBRATION
+# =============================================================================
+
+def build_calibration_table(
+    y_true,
+    probabilities,
+) -> pd.DataFrame:
+    """Build calibration-curve data."""
+
+    observed_rate, predicted_rate = (
+        calibration_curve(
+            y_true,
+            probabilities,
+            n_bins=10,
+            strategy="quantile",
+        )
+    )
+
+    return pd.DataFrame(
+        {
+            "MeanPredictedRisk": (
+                predicted_rate
+            ),
+
+            "ObservedInactiveRate": (
+                observed_rate
+            ),
+        }
+    )
+
+
+# =============================================================================
+# 9. LOGISTIC REGRESSION INTERPRETATION
+# =============================================================================
+
+def extract_feature_importance(
+    model_pipeline,
+) -> pd.DataFrame:
+    """
+    Extract Logistic Regression coefficients.
+
+    Positive coefficient:
+        Higher transformed feature value is associated with higher
+        predicted inactivity risk.
+
+    Negative coefficient:
+        Associated with lower predicted inactivity risk.
+
+    These are predictive associations, not causal effects.
+    """
+
+    preprocessor = (
+        model_pipeline
+        .named_steps["preprocessor"]
+    )
+
+    estimator = (
+        model_pipeline
+        .named_steps["model"]
+    )
+
+    feature_names = (
+        preprocessor
+        .get_feature_names_out()
+    )
+
+    if not hasattr(
+        estimator,
+        "coef_",
+    ):
+        logger.warning(
+            "Selected model has no coef_; "
+            "feature coefficient extraction skipped."
+        )
+
+        return pd.DataFrame()
+
+
+    coefficients = (
+        estimator.coef_[0]
+    )
+
+
+    importance = pd.DataFrame(
+        {
+            "Feature": feature_names,
+            "Coefficient": coefficients,
+        }
+    )
+
+
+    importance[
+        "AbsoluteCoefficient"
+    ] = (
+        importance[
+            "Coefficient"
+        ].abs()
+    )
+
+
+    importance[
+        "Direction"
+    ] = np.where(
+        importance["Coefficient"] > 0,
+        "Higher Inactivity Risk",
+        "Lower Inactivity Risk",
+    )
+
+
+    importance = (
+        importance
+        .sort_values(
+            "AbsoluteCoefficient",
+            ascending=False,
+        )
+        .reset_index(drop=True)
+    )
+
+    return importance
+
+
+# =============================================================================
+# 10. RISK BANDS
+# =============================================================================
+
+def assign_risk_bands(
+    probabilities: pd.Series,
+) -> pd.Series:
+    """
+    Create relative risk bands based on TEST risk ranking.
+
+    Top 20% risk:
+        High Risk
+
+    Next 30%:
+        Medium Risk
+
+    Bottom 50%:
+        Low Risk
+
+    These are prioritization bands, not causal or clinical thresholds.
+    """
+
+    percentile_rank = probabilities.rank(
+        pct=True,
+        method="average",
+    )
+
+    return pd.Series(
+        np.select(
+            [
+                percentile_rank > 0.80,
+                percentile_rank > 0.50,
+            ],
+            [
+                "High Risk",
+                "Medium Risk",
+            ],
+            default="Low Risk",
+        ),
+        index=probabilities.index,
+    )
+
+
+# =============================================================================
+# 11. RISK BAND SUMMARY
+# =============================================================================
+
+def build_risk_band_summary(
+    predictions: pd.DataFrame,
+) -> pd.DataFrame:
+    """Summarize predicted and observed risk by band."""
+
+    summary = (
+        predictions
+        .groupby(
+            "RiskBand",
+            observed=True,
+        )
+        .agg(
+            Customers=(
+                "CustomerID",
+                "count",
+            ),
+
+            AveragePredictedRisk=(
+                "InactivityRiskProbability",
+                "mean",
+            ),
+
+            ObservedInactiveRate=(
+                "InactiveTarget",
+                "mean",
+            ),
+
+            ActualInactiveCustomers=(
+                "InactiveTarget",
+                "sum",
+            ),
+        )
+        .reset_index()
+    )
+
+
+    risk_order = {
+        "High Risk": 1,
+        "Medium Risk": 2,
+        "Low Risk": 3,
+    }
+
+
+    summary[
+        "RiskOrder"
+    ] = (
+        summary[
+            "RiskBand"
+        ]
+        .map(risk_order)
+    )
+
+
+    summary = (
+        summary
+        .sort_values(
+            "RiskOrder"
+        )
+        .drop(
+            columns=[
+                "RiskOrder"
+            ]
+        )
+        .reset_index(drop=True)
+    )
+
+
+    return summary
+
+
+# =============================================================================
+# 12. UPDATE METADATA
+# =============================================================================
+
+def update_metadata(
+    metadata: dict,
+    threshold: float,
+    test_metrics: dict,
+) -> None:
+    """Store final threshold and test performance."""
+
+    metadata[
+        "selected_threshold"
+    ] = float(threshold)
+
+    metadata[
+        "threshold_selection_strategy"
+    ] = THRESHOLD_SELECTION_STRATEGY
+
+    metadata[
+        "final_test_metrics"
+    ] = test_metrics
+
+    metadata[
+        "test_evaluated"
+    ] = True
+
+
+    with open(
+        METADATA_PATH,
+        "w",
+        encoding="utf-8",
+    ) as file:
+
+        json.dump(
+            metadata,
+            file,
+            indent=4,
+        )
+
+
+# =============================================================================
+# 13. MAIN
+# =============================================================================
+
+def main() -> None:
+
+    # -------------------------------------------------------------------------
+    # Load model + metadata
+    # -------------------------------------------------------------------------
+
+    model, metadata = (
+        load_artifacts()
+    )
+
+
+    model_features = metadata[
+        "all_model_features"
+    ]
+
+
+    logger.info(
+        "Loaded model: %s",
+        metadata["model_name"],
+    )
+
+    logger.info(
+        "Model version: %s",
+        metadata["model_version"],
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Load datasets
+    # -------------------------------------------------------------------------
+
+    validation = load_dataset(
+        VALIDATION_PATH,
+        "Validation",
+        model_features,
+    )
+
+    test = load_dataset(
+        TEST_PATH,
+        "Test",
+        model_features,
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Validation probabilities
+    # -------------------------------------------------------------------------
+
+    X_validation = validation[
+        model_features
+    ]
+
+    y_validation = validation[
+        TARGET_COLUMN
+    ]
+
+
+    validation_probabilities = (
+        model.predict_proba(
+            X_validation
+        )[:, 1]
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Select threshold on VALIDATION ONLY
+    # -------------------------------------------------------------------------
+
+    threshold_analysis = (
+        analyze_thresholds(
+            y_true=y_validation,
+            probabilities=validation_probabilities,
+        )
+    )
+
+
+    threshold_analysis.to_csv(
+        THRESHOLD_ANALYSIS_PATH,
+        index=False,
+    )
+
+
+    selected_threshold = (
+        select_threshold(
+            threshold_analysis
+        )
+    )
+
+
+    validation_metrics = (
+        calculate_metrics(
+            y_true=y_validation,
+            probabilities=validation_probabilities,
+            threshold=selected_threshold,
+        )
+    )
+
+
+    logger.info(
+        "Selected threshold using Validation F1: %.2f",
+        selected_threshold,
+    )
+
+
+    # -------------------------------------------------------------------------
+    # NOW OPEN TEST
+    # -------------------------------------------------------------------------
+
+    X_test = test[
+        model_features
+    ]
+
+    y_test = test[
+        TARGET_COLUMN
+    ]
+
+
+    test_probabilities = (
+        model.predict_proba(
+            X_test
+        )[:, 1]
+    )
+
+
+    test_metrics = (
+        calculate_metrics(
+            y_true=y_test,
+            probabilities=test_probabilities,
+            threshold=selected_threshold,
+        )
+    )
+
+
+    test_predictions_binary = (
+        test_probabilities
+        >= selected_threshold
+    ).astype(int)
+
+
+    # -------------------------------------------------------------------------
+    # Test prediction dataset
+    # -------------------------------------------------------------------------
+
+    predictions = pd.DataFrame(
+        {
+            "CustomerID": (
+                test["CustomerID"]
+            ),
+
+            "CutoffDate": (
+                test["CutoffDate"]
+            ),
+
+            "OutcomeEndDate": (
+                test["OutcomeEndDate"]
+            ),
+
+            "InactiveTarget": (
+                y_test
+            ),
+
+            "InactivityRiskProbability": (
+                test_probabilities
+            ),
+
+            "PredictedInactive": (
+                test_predictions_binary
+            ),
+        }
+    )
+
+
+    predictions[
+        "RiskBand"
+    ] = assign_risk_bands(
+        predictions[
+            "InactivityRiskProbability"
+        ]
+    )
+
+
+    predictions[
+        "PredictionCorrect"
+    ] = (
+        predictions[
+            "InactiveTarget"
+        ]
+        ==
+        predictions[
+            "PredictedInactive"
+        ]
+    ).astype(int)
+
+
+    predictions[
+        "ErrorType"
+    ] = np.select(
+        [
+            (
+                predictions[
+                    "InactiveTarget"
+                ] == 1
+            )
+            &
+            (
+                predictions[
+                    "PredictedInactive"
+                ] == 1
+            ),
+
+            (
+                predictions[
+                    "InactiveTarget"
+                ] == 0
+            )
+            &
+            (
+                predictions[
+                    "PredictedInactive"
+                ] == 0
+            ),
+
+            (
+                predictions[
+                    "InactiveTarget"
+                ] == 0
+            )
+            &
+            (
+                predictions[
+                    "PredictedInactive"
+                ] == 1
+            ),
+
+            (
+                predictions[
+                    "InactiveTarget"
+                ] == 1
+            )
+            &
+            (
+                predictions[
+                    "PredictedInactive"
+                ] == 0
+            ),
+        ],
+
+        [
+            "True Positive",
+            "True Negative",
+            "False Positive",
+            "False Negative",
+        ],
+
+        default="Unknown",
+    )
+
+
+    predictions.to_csv(
+        TEST_PREDICTIONS_PATH,
+        index=False,
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Calibration
+    # -------------------------------------------------------------------------
+
+    calibration = (
+        build_calibration_table(
+            y_true=y_test,
+            probabilities=test_probabilities,
+        )
+    )
+
+
+    calibration.to_csv(
+        CALIBRATION_PATH,
+        index=False,
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Feature coefficients
+    # -------------------------------------------------------------------------
+
+    feature_importance = (
+        extract_feature_importance(
+            model
+        )
+    )
+
+
+    if not feature_importance.empty:
+
+        feature_importance.to_csv(
+            FEATURE_IMPORTANCE_PATH,
+            index=False,
+        )
+
+
+    # -------------------------------------------------------------------------
+    # Risk bands
+    # -------------------------------------------------------------------------
+
+    risk_band_summary = (
+        build_risk_band_summary(
+            predictions
+        )
+    )
+
+
+    risk_band_summary.to_csv(
+        RISK_BAND_PATH,
+        index=False,
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Save metrics
+    # -------------------------------------------------------------------------
+
+    output_metrics = {
+        "model_version": (
+            metadata[
+                "model_version"
+            ]
+        ),
+
+        "model_name": (
+            metadata[
+                "model_name"
+            ]
+        ),
+
+        "threshold_selection_strategy": (
+            THRESHOLD_SELECTION_STRATEGY
+        ),
+
+        "selected_threshold": (
+            selected_threshold
+        ),
+
+        "validation_metrics_at_selected_threshold": (
+            validation_metrics
+        ),
+
+        "test_metrics": (
+            test_metrics
+        ),
+
+        "test_positive_rate": float(
+            y_test.mean()
+        ),
+    }
+
+
+    with open(
+        TEST_METRICS_PATH,
+        "w",
+        encoding="utf-8",
+    ) as file:
+
+        json.dump(
+            output_metrics,
+            file,
+            indent=4,
+        )
+
+
+    update_metadata(
+        metadata=metadata,
+        threshold=selected_threshold,
+        test_metrics=test_metrics,
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Print final evaluation
+    # -------------------------------------------------------------------------
+
+    print("\n")
+    print("=" * 90)
+    print("CUSTOMER INACTIVITY MODEL - FINAL EVALUATION")
+    print("=" * 90)
+
+    print(
+        f"Model                  : "
+        f"{metadata['model_name']}"
+    )
+
+    print(
+        f"Model Version          : "
+        f"{metadata['model_version']}"
+    )
+
+    print(
+        f"Selected Threshold     : "
+        f"{selected_threshold:.2f}"
+    )
+
+    print(
+        f"Threshold Strategy     : "
+        f"{THRESHOLD_SELECTION_STRATEGY}"
+    )
+
+
+    print("\nVALIDATION AT SELECTED THRESHOLD")
+    print("-" * 90)
+
+    print(
+        f"Precision              : "
+        f"{validation_metrics['precision']:.4f}"
+    )
+
+    print(
+        f"Recall                 : "
+        f"{validation_metrics['recall']:.4f}"
+    )
+
+    print(
+        f"F1                     : "
+        f"{validation_metrics['f1']:.4f}"
+    )
+
+
+    print("\nFINAL TEST PERFORMANCE")
+    print("-" * 90)
+
+    print(
+        f"Accuracy               : "
+        f"{test_metrics['accuracy']:.4f}"
+    )
+
+    print(
+        f"Precision              : "
+        f"{test_metrics['precision']:.4f}"
+    )
+
+    print(
+        f"Recall                 : "
+        f"{test_metrics['recall']:.4f}"
+    )
+
+    print(
+        f"F1                     : "
+        f"{test_metrics['f1']:.4f}"
+    )
+
+    print(
+        f"ROC-AUC                : "
+        f"{test_metrics['roc_auc']:.4f}"
+    )
+
+    print(
+        f"PR-AUC                 : "
+        f"{test_metrics['pr_auc']:.4f}"
+    )
+
+    print(
+        f"Brier Score            : "
+        f"{test_metrics['brier_score']:.4f}"
+    )
+
+
+    print("\nCONFUSION MATRIX")
+    print("-" * 90)
+
+    print(
+        f"True Negative          : "
+        f"{test_metrics['true_negative']:,}"
+    )
+
+    print(
+        f"False Positive         : "
+        f"{test_metrics['false_positive']:,}"
+    )
+
+    print(
+        f"False Negative         : "
+        f"{test_metrics['false_negative']:,}"
+    )
+
+    print(
+        f"True Positive          : "
+        f"{test_metrics['true_positive']:,}"
+    )
+
+
+    print("\nRISK BAND SUMMARY")
+    print("-" * 90)
+
+    print(
+        risk_band_summary.to_string(
+            index=False,
+            float_format=lambda value: (
+                f"{value:.4f}"
+            ),
+        )
+    )
+
+
+    if not feature_importance.empty:
+
+        print("\nTOP 15 PREDICTIVE FEATURES")
+        print("-" * 90)
+
+        print(
+            feature_importance
+            .head(15)
+            .to_string(
+                index=False,
+                float_format=lambda value: (
+                    f"{value:.4f}"
+                ),
+            )
+        )
+
+
+    print("\nARTIFACTS")
+    print("-" * 90)
+
+    print(
+        f"Test Metrics           : "
+        f"{TEST_METRICS_PATH}"
+    )
+
+    print(
+        f"Test Predictions       : "
+        f"{TEST_PREDICTIONS_PATH}"
+    )
+
+    print(
+        f"Threshold Analysis     : "
+        f"{THRESHOLD_ANALYSIS_PATH}"
+    )
+
+    print(
+        f"Calibration            : "
+        f"{CALIBRATION_PATH}"
+    )
+
+    print(
+        f"Feature Importance     : "
+        f"{FEATURE_IMPORTANCE_PATH}"
+    )
+
+    print(
+        f"Risk Band Summary      : "
+        f"{RISK_BAND_PATH}"
+    )
+
+    print("=" * 90)
+
+
+if __name__ == "__main__":
+    main()
+
+============================================================
+FILE: .\python\ml\predict.py
+============================================================
+"""
+===============================================================================
+Project : Emirates Retail Group (ERG)
+File    : python/ml/predict.py
+Purpose : Customer Inactivity Risk Scoring
+===============================================================================
+
+Loads:
+- Approved preprocessing + model pipeline
+- Model metadata
+- Selected business threshold
+
+Outputs:
+- Inactivity risk probability
+- Predicted inactivity flag
+- Risk rank
+- Risk band
+- Customer value
+- Risk x Value priority score
+
+Important:
+Predictions indicate predictive association, not guaranteed future behavior.
+===============================================================================
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+
+
+# =============================================================================
+# Paths
+# =============================================================================
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+DATA_DIR = (
+    PROJECT_ROOT
+    / "data"
+    / "processed"
+)
+
+ARTIFACT_DIR = (
+    PROJECT_ROOT
+    / "models"
+    / "artifacts"
+)
+
+MODEL_PATH = (
+    ARTIFACT_DIR
+    / "customer_inactivity_pipeline.joblib"
+)
+
+METADATA_PATH = (
+    ARTIFACT_DIR
+    / "customer_inactivity_metadata.json"
+)
+
+DEFAULT_INPUT_PATH = (
+    DATA_DIR
+    / "customer_inactivity_test.csv"
+)
+
+OUTPUT_PATH = (
+    ARTIFACT_DIR
+    / "customer_inactivity_scored_customers.csv"
+)
+
+
+# =============================================================================
+# Load Model
+# =============================================================================
+
+def load_model():
+    """Load approved model and metadata."""
+
+    if not MODEL_PATH.exists():
+        raise FileNotFoundError(
+            f"Model not found: {MODEL_PATH}"
+        )
+
+    if not METADATA_PATH.exists():
+        raise FileNotFoundError(
+            f"Metadata not found: {METADATA_PATH}"
+        )
+
+    model = joblib.load(
+        MODEL_PATH
+    )
+
+    with open(
+        METADATA_PATH,
+        "r",
+        encoding="utf-8",
+    ) as file:
+        metadata = json.load(file)
+
+    threshold = metadata.get(
+        "selected_threshold"
+    )
+
+    if threshold is None:
+        raise ValueError(
+            "No selected threshold found in metadata. "
+            "Run evaluate.py first."
+        )
+
+    return (
+        model,
+        metadata,
+        float(threshold),
+    )
+
+
+# =============================================================================
+# Risk Bands
+# =============================================================================
+
+def assign_risk_bands(
+    probabilities: pd.Series,
+) -> pd.Series:
+    """
+    Relative portfolio risk bands.
+
+    Top 20%    -> High Risk
+    Next 30%   -> Medium Risk
+    Bottom 50% -> Low Risk
+
+    These are prioritization bands rather than causal thresholds.
+    """
+
+    percentile_rank = probabilities.rank(
+        pct=True,
+        method="average",
+    )
+
+    return pd.Series(
+        np.select(
+            [
+                percentile_rank > 0.80,
+                percentile_rank > 0.50,
+            ],
+            [
+                "High Risk",
+                "Medium Risk",
+            ],
+            default="Low Risk",
+        ),
+        index=probabilities.index,
+    )
+
+
+# =============================================================================
+# Priority Bands
+# =============================================================================
+
+def assign_priority_band(
+    priority_percentile: pd.Series,
+) -> pd.Series:
+    """CRM prioritization based on risk x value."""
+
+    return pd.Series(
+        np.select(
+            [
+                priority_percentile > 0.90,
+                priority_percentile > 0.70,
+            ],
+            [
+                "Critical Priority",
+                "High Priority",
+            ],
+            default="Standard Priority",
+        ),
+        index=priority_percentile.index,
+    )
+
+
+# =============================================================================
+# Score Customers
+# =============================================================================
+
+def score_customers(
+    dataframe: pd.DataFrame,
+) -> pd.DataFrame:
+    """Score a temporally valid customer feature dataset."""
+
+    (
+        model,
+        metadata,
+        threshold,
+    ) = load_model()
+
+    model_features = metadata[
+        "all_model_features"
+    ]
+
+    missing_features = (
+        set(model_features)
+        - set(dataframe.columns)
+    )
+
+    if missing_features:
+        raise ValueError(
+            "Input data is missing model features: "
+            f"{sorted(missing_features)}"
+        )
+
+    features = dataframe[
+        model_features
+    ].copy()
+
+    probabilities = (
+        model.predict_proba(
+            features
+        )[:, 1]
+    )
+
+    output = dataframe.copy()
+
+    output[
+        "InactivityRiskProbability"
+    ] = probabilities
+
+    output[
+        "PredictedInactive"
+    ] = (
+        probabilities >= threshold
+    ).astype(int)
+
+    output[
+        "SelectedThreshold"
+    ] = threshold
+
+    output[
+        "RiskPercentile"
+    ] = (
+        pd.Series(
+            probabilities,
+            index=output.index,
+        )
+        .rank(
+            pct=True,
+            method="average",
+        )
+    )
+
+    output[
+        "RiskBand"
+    ] = assign_risk_bands(
+        output[
+            "InactivityRiskProbability"
+        ]
+    )
+
+    # -------------------------------------------------------------------------
+    # Economic value
+    # -------------------------------------------------------------------------
+
+    if "LifetimeRevenue" in output.columns:
+
+        max_value = (
+            output[
+                "LifetimeRevenue"
+            ]
+            .max()
+        )
+
+        if max_value > 0:
+
+            output[
+                "CustomerValueScore"
+            ] = (
+                output[
+                    "LifetimeRevenue"
+                ]
+                / max_value
+            )
+
+        else:
+
+            output[
+                "CustomerValueScore"
+            ] = 0.0
+
+    else:
+
+        output[
+            "CustomerValueScore"
+        ] = 1.0
+
+    # -------------------------------------------------------------------------
+    # Risk × Value prioritization
+    # -------------------------------------------------------------------------
+
+    output[
+        "PriorityScore"
+    ] = (
+        output[
+            "InactivityRiskProbability"
+        ]
+        *
+        output[
+            "CustomerValueScore"
+        ]
+    )
+
+    output[
+        "PriorityPercentile"
+    ] = (
+        output[
+            "PriorityScore"
+        ]
+        .rank(
+            pct=True,
+            method="average",
+        )
+    )
+
+    output[
+        "PriorityBand"
+    ] = assign_priority_band(
+        output[
+            "PriorityPercentile"
+        ]
+    )
+
+    output[
+        "ModelVersion"
+    ] = metadata[
+        "model_version"
+    ]
+
+    output[
+        "ModelName"
+    ] = metadata[
+        "model_name"
+    ]
+
+    return output
+
+
+# =============================================================================
+# Main
+# =============================================================================
+
+def main() -> None:
+    """Batch scoring example."""
+
+    if not DEFAULT_INPUT_PATH.exists():
+
+        raise FileNotFoundError(
+            f"Input file not found: "
+            f"{DEFAULT_INPUT_PATH}"
+        )
+
+    dataframe = pd.read_csv(
+        DEFAULT_INPUT_PATH
+    )
+
+    scored = score_customers(
+        dataframe
+    )
+
+    scored = scored.sort_values(
+        by=[
+            "PriorityScore",
+            "InactivityRiskProbability",
+        ],
+        ascending=False,
+    )
+
+    scored.to_csv(
+        OUTPUT_PATH,
+        index=False,
+    )
+
+    (
+        model,
+        metadata,
+        threshold,
+    ) = load_model()
+
+    print("\n")
+    print("=" * 90)
+    print("CUSTOMER INACTIVITY SCORING")
+    print("=" * 90)
+
+    print(
+        f"Model Version       : "
+        f"{metadata['model_version']}"
+    )
+
+    print(
+        f"Model               : "
+        f"{metadata['model_name']}"
+    )
+
+    print(
+        f"Threshold           : "
+        f"{threshold:.2f}"
+    )
+
+    print(
+        f"Customers Scored    : "
+        f"{len(scored):,}"
+    )
+
+    print(
+        f"Predicted Inactive  : "
+        f"{scored['PredictedInactive'].sum():,}"
+    )
+
+    print(
+        f"Average Risk        : "
+        f"{scored['InactivityRiskProbability'].mean():.2%}"
+    )
+
+
+    print("\nRISK BAND DISTRIBUTION")
+    print("-" * 90)
+
+    risk_summary = (
+        scored[
+            "RiskBand"
+        ]
+        .value_counts()
+        .reindex(
+            [
+                "High Risk",
+                "Medium Risk",
+                "Low Risk",
+            ]
+        )
+    )
+
+    print(
+        risk_summary.to_string()
+    )
+
+
+    print("\nTOP 20 CRM PRIORITIES")
+    print("-" * 90)
+
+    display_columns = [
+        "CustomerID",
+        "InactivityRiskProbability",
+        "RiskBand",
+        "LifetimeRevenue",
+        "PriorityScore",
+        "PriorityBand",
+    ]
+
+    available_columns = [
+        column
+        for column in display_columns
+        if column in scored.columns
+    ]
+
+    print(
+        scored[
+            available_columns
+        ]
+        .head(20)
+        .to_string(
+            index=False,
+            float_format=lambda value: (
+                f"{value:.4f}"
+            ),
+        )
+    )
+
+
+    print("\nOutput:")
+    print(OUTPUT_PATH)
+
+    print("=" * 90)
+
+
+if __name__ == "__main__":
+    main()
+
+============================================================
+FILE: .\models\artifacts\customer_inactivity_metadata.json
+============================================================
+{
+    "project": "Emirates Retail Group (ERG)",
+    "model_version": "customer_inactivity_v1",
+    "model_name": "Logistic Regression",
+    "training_timestamp_utc": "2026-08-26T17:42:18.280483+00:00",
+    "random_state": 42,
+    "target_column": "InactiveTarget",
+    "target_definition": "InactiveTarget = 1 when an eligible customer makes no completed purchase during the future 180-day outcome window.",
+    "outcome_days": 180,
+    "model_selection_metric": "PR_AUC",
+    "default_training_threshold": 0.5,
+    "train_cutoff": "2024-06-30",
+    "train_outcome_end": "2024-12-27",
+    "validation_cutoff": "2024-12-31",
+    "validation_outcome_end": "2025-06-29",
+    "test_cutoff": "2025-06-30",
+    "test_outcome_end": "2025-12-27",
+    "train_rows": 3117,
+    "validation_rows": 3565,
+    "test_rows": 3939,
+    "train_positive_rate": 0.3265960859801091,
+    "validation_positive_rate": 0.39102384291725106,
+    "test_positive_rate": 0.3148007108403148,
+    "numeric_features": [
+        "RecencyDays",
+        "DaysSincePreviousOrder",
+        "LifetimeOrders",
+        "OrdersLast30Days",
+        "OrdersLast90Days",
+        "OrdersLast180Days",
+        "LifetimeRevenue",
+        "RevenueLast90Days",
+        "RevenueLast180Days",
+        "AverageOrderValue",
+        "LifetimeGrossProfit",
+        "AverageGrossMarginPct",
+        "CustomerTenureDays",
+        "IsLoyaltyMember",
+        "LoyaltyTenureDays",
+        "AverageDiscountRatePct",
+        "DiscountedOrderShare",
+        "HistoricalReturnedUnits",
+        "HistoricalReturnedValue",
+        "HistoricalReturnRate",
+        "EcommerceOrderShare",
+        "StoreOrderShare",
+        "OmnichannelFlag",
+        "CategoryDiversity",
+        "DepartmentDiversity",
+        "PremiumProductShare",
+        "AverageDeliveryTimeDays",
+        "HistoricalDelayedDeliveryRate"
+    ],
+    "categorical_features": [
+        "AcquisitionChannel"
+    ],
+    "all_model_features": [
+        "RecencyDays",
+        "DaysSincePreviousOrder",
+        "LifetimeOrders",
+        "OrdersLast30Days",
+        "OrdersLast90Days",
+        "OrdersLast180Days",
+        "LifetimeRevenue",
+        "RevenueLast90Days",
+        "RevenueLast180Days",
+        "AverageOrderValue",
+        "LifetimeGrossProfit",
+        "AverageGrossMarginPct",
+        "CustomerTenureDays",
+        "IsLoyaltyMember",
+        "LoyaltyTenureDays",
+        "AverageDiscountRatePct",
+        "DiscountedOrderShare",
+        "HistoricalReturnedUnits",
+        "HistoricalReturnedValue",
+        "HistoricalReturnRate",
+        "EcommerceOrderShare",
+        "StoreOrderShare",
+        "OmnichannelFlag",
+        "CategoryDiversity",
+        "DepartmentDiversity",
+        "PremiumProductShare",
+        "AverageDeliveryTimeDays",
+        "HistoricalDelayedDeliveryRate",
+        "AcquisitionChannel"
+    ],
+    "selected_model_validation_metrics": {
+        "accuracy": 0.6687237026647966,
+        "precision": 0.5657001850709439,
+        "recall": 0.6578192252510761,
+        "f1": 0.6082918739635158,
+        "roc_auc": 0.7294224045012282,
+        "pr_auc": 0.6040273718521496
+    },
+    "test_used_for_model_selection": false,
+    "selected_threshold": 0.4,
+    "threshold_selection_strategy": "Maximum Validation F1",
+    "final_test_metrics": {
+        "threshold": 0.4,
+        "accuracy": 0.6257933485656257,
+        "precision": 0.4472497745716862,
+        "recall": 0.8,
+        "f1": 0.573742047426258,
+        "roc_auc": 0.7466651328449007,
+        "pr_auc": 0.5548318871517742,
+        "brier_score": 0.1968260490536537,
+        "true_negative": 1473,
+        "false_positive": 1226,
+        "false_negative": 248,
+        "true_positive": 992
+    },
+    "test_evaluated": true
+}
+
+============================================================
+FILE: .\models\artifacts\customer_inactivity_test_metrics.json
+============================================================
+{
+    "model_version": "customer_inactivity_v1",
+    "model_name": "Logistic Regression",
+    "threshold_selection_strategy": "Maximum Validation F1",
+    "selected_threshold": 0.4,
+    "validation_metrics_at_selected_threshold": {
+        "threshold": 0.4,
+        "accuracy": 0.6457223001402524,
+        "precision": 0.5312649164677804,
+        "recall": 0.7984218077474893,
+        "f1": 0.6380051590713671,
+        "roc_auc": 0.7294224045012282,
+        "pr_auc": 0.6040273718521496,
+        "brier_score": 0.20577760195881678,
+        "true_negative": 1189,
+        "false_positive": 982,
+        "false_negative": 281,
+        "true_positive": 1113
+    },
+    "test_metrics": {
+        "threshold": 0.4,
+        "accuracy": 0.6257933485656257,
+        "precision": 0.4472497745716862,
+        "recall": 0.8,
+        "f1": 0.573742047426258,
+        "roc_auc": 0.7466651328449007,
+        "pr_auc": 0.5548318871517742,
+        "brier_score": 0.1968260490536537,
+        "true_negative": 1473,
+        "false_positive": 1226,
+        "false_negative": 248,
+        "true_positive": 992
+    },
+    "test_positive_rate": 0.3148007108403148
+}
+
+============================================================
+FILE: .\apps\ml_dashboard\app.py
+============================================================
+
+============================================================
+FILE: .\apps\ml_dashboard\pages\01_Risk_Dashboard.py
+============================================================
+
+============================================================
+FILE: .\apps\ml_dashboard\pages\02_Customer_Scoring.py
+============================================================
+
+============================================================
+FILE: .\apps\ml_dashboard\pages\03_What_If.py
+============================================================
+
+============================================================
+FILE: .\apps\ml_dashboard\pages\04_Model_Performance.py
+============================================================

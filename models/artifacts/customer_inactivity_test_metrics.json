@@ -1,0 +1,35 @@
+{
+    "model_version": "customer_inactivity_v1",
+    "model_name": "Logistic Regression",
+    "threshold_selection_strategy": "Maximum Validation F1",
+    "selected_threshold": 0.4,
+    "validation_metrics_at_selected_threshold": {
+        "threshold": 0.4,
+        "accuracy": 0.6457223001402524,
+        "precision": 0.5312649164677804,
+        "recall": 0.7984218077474893,
+        "f1": 0.6380051590713671,
+        "roc_auc": 0.7294224045012282,
+        "pr_auc": 0.6040273718521496,
+        "brier_score": 0.20577760195881678,
+        "true_negative": 1189,
+        "false_positive": 982,
+        "false_negative": 281,
+        "true_positive": 1113
+    },
+    "test_metrics": {
+        "threshold": 0.4,
+        "accuracy": 0.6257933485656257,
+        "precision": 0.4472497745716862,
+        "recall": 0.8,
+        "f1": 0.573742047426258,
+        "roc_auc": 0.7466651328449007,
+        "pr_auc": 0.5548318871517742,
+        "brier_score": 0.1968260490536537,
+        "true_negative": 1473,
+        "false_positive": 1226,
+        "false_negative": 248,
+        "true_positive": 992
+    },
+    "test_positive_rate": 0.3148007108403148
+}

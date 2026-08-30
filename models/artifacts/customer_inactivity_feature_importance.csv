@@ -1,0 +1,36 @@
+Feature,Coefficient,AbsoluteCoefficient,Direction
+numeric__LifetimeOrders,-0.9593102319227673,0.9593102319227673,Lower Inactivity Risk
+numeric__RevenueLast180Days,-0.2713337698197641,0.2713337698197641,Lower Inactivity Risk
+numeric__CustomerTenureDays,0.24668241648140918,0.24668241648140918,Higher Inactivity Risk
+numeric__CategoryDiversity,-0.2450424127836772,0.2450424127836772,Lower Inactivity Risk
+numeric__HistoricalReturnedUnits,0.1843237229287875,0.1843237229287875,Higher Inactivity Risk
+numeric__OrdersLast90Days,-0.1479589455746959,0.1479589455746959,Lower Inactivity Risk
+numeric__AverageDiscountRatePct,-0.13658457585680076,0.13658457585680076,Lower Inactivity Risk
+numeric__RevenueLast90Days,0.13571355044229794,0.13571355044229794,Higher Inactivity Risk
+categorical__AcquisitionChannel_Social Media,-0.11816033991945597,0.11816033991945597,Lower Inactivity Risk
+numeric__AverageDeliveryTimeDays,-0.10986303226160586,0.10986303226160586,Lower Inactivity Risk
+categorical__AcquisitionChannel_Organic Search,-0.09310254285320985,0.09310254285320985,Lower Inactivity Risk
+numeric__IsLoyaltyMember,-0.09209786442292964,0.09209786442292964,Lower Inactivity Risk
+numeric__OrdersLast180Days,0.08768896653947644,0.08768896653947644,Higher Inactivity Risk
+categorical__AcquisitionChannel_In-Store,0.08659830141395226,0.08659830141395226,Higher Inactivity Risk
+categorical__AcquisitionChannel_Paid Search,-0.0810728213541965,0.0810728213541965,Lower Inactivity Risk
+numeric__DaysSincePreviousOrder,0.08056169673343196,0.08056169673343196,Higher Inactivity Risk
+numeric__AverageGrossMarginPct,-0.0758558037125205,0.0758558037125205,Lower Inactivity Risk
+numeric__HistoricalDelayedDeliveryRate,0.07530157765767777,0.07530157765767777,Higher Inactivity Risk
+numeric__LifetimeGrossProfit,0.07395869330652184,0.07395869330652184,Higher Inactivity Risk
+categorical__AcquisitionChannel_Email,0.07374330423570973,0.07374330423570973,Higher Inactivity Risk
+numeric__PremiumProductShare,-0.06181638582547499,0.06181638582547499,Lower Inactivity Risk
+numeric__LoyaltyTenureDays,-0.061579576596546594,0.061579576596546594,Lower Inactivity Risk
+numeric__LifetimeRevenue,0.04533772095018215,0.04533772095018215,Higher Inactivity Risk
+numeric__OrdersLast30Days,-0.04432825753570281,0.04432825753570281,Lower Inactivity Risk
+numeric__EcommerceOrderShare,0.036743038056214095,0.036743038056214095,Higher Inactivity Risk
+numeric__StoreOrderShare,-0.036743038054425706,0.036743038054425706,Lower Inactivity Risk
+categorical__AcquisitionChannel_Referral,-0.034855691638986434,0.034855691638986434,Lower Inactivity Risk
+numeric__OmnichannelFlag,-0.03319744986160292,0.03319744986160292,Lower Inactivity Risk
+numeric__HistoricalReturnedValue,-0.03193071910849746,0.03193071910849746,Lower Inactivity Risk
+numeric__DepartmentDiversity,0.02650661751291414,0.02650661751291414,Higher Inactivity Risk
+numeric__RecencyDays,-0.02457037050061,0.02457037050061,Lower Inactivity Risk
+numeric__HistoricalReturnRate,-0.014875764637532252,0.014875764637532252,Lower Inactivity Risk
+numeric__AverageOrderValue,-0.0027136788147183524,0.0027136788147183524,Lower Inactivity Risk
+categorical__AcquisitionChannel_Affiliate,0.002068938221653741,0.002068938221653741,Higher Inactivity Risk
+numeric__DiscountedOrderShare,0.0012630473398491985,0.0012630473398491985,Higher Inactivity Risk

@@ -22,9 +22,10 @@ ERG_RED = "#C8102E"
 ERG_GREEN = "#006C35"
 ERG_DARK = "#17202A"
 ERG_GOLD = "#C9A227"
-ERG_BACKGROUND = "#F5F7FA"
+ERG_BACKGROUND = "#EEF2F1"
 ERG_CARD = "#FFFFFF"
-ERG_MUTED = "#667085"
+ERG_MUTED = "#475467"
+ERG_TEXT = "#1D2939"
 
 
 # =============================================================================
@@ -47,9 +48,30 @@ def apply_erg_theme() -> None:
                 background:
                     linear-gradient(
                         180deg,
-                        #FFFFFF 0px,
-                        {ERG_BACKGROUND} 420px
+                        #F8FAF9 0px,
+                        {ERG_BACKGROUND} 520px
                     );
+                color: {ERG_TEXT};
+            }}
+
+            .stApp p,
+            .stApp label,
+            .stApp [data-testid="stMarkdownContainer"],
+            .stApp [data-testid="stCaptionContainer"] {{
+                color: {ERG_TEXT};
+            }}
+
+            .stApp input,
+            .stApp textarea,
+            .stApp [data-baseweb="select"] > div,
+            .stApp [data-baseweb="input"] > div {{
+                color: {ERG_TEXT};
+                background-color: #FFFFFF;
+            }}
+
+            .stApp input::placeholder,
+            .stApp textarea::placeholder {{
+                color: {ERG_MUTED};
             }}
 
 
@@ -139,7 +161,7 @@ def apply_erg_theme() -> None:
                     rgba(255, 255, 255, 0.055);
             }}
 
-            .erg-eyebrow {{
+            .stApp .erg-eyebrow {{
                 color: #D0D5DD;
                 font-size: 0.78rem;
                 font-weight: 700;
@@ -151,7 +173,7 @@ def apply_erg_theme() -> None:
                 z-index: 1;
             }}
 
-            .erg-header h1 {{
+            .stApp .erg-header h1 {{
                 color: #FFFFFF !important;
                 margin: 0 !important;
                 padding: 0 !important;
@@ -164,7 +186,7 @@ def apply_erg_theme() -> None:
                 z-index: 1;
             }}
 
-            .erg-header p {{
+            .stApp .erg-header p {{
                 margin: 8px 0 0 0 !important;
                 padding: 0 !important;
 
@@ -255,7 +277,7 @@ def apply_erg_theme() -> None:
             ============================================================ */
 
             [data-testid="stSidebar"] {{
-                background: #FFFFFF;
+                background: #F8FAF9;
                 border-right: 1px solid #EAECF0;
             }}
 
@@ -320,7 +342,7 @@ def apply_erg_theme() -> None:
             ============================================================ */
 
             [data-testid="stExpander"] {{
-                background: white;
+                background: {ERG_CARD};
                 border: 1px solid #E4E7EC;
                 border-radius: 10px;
             }}

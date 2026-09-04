@@ -37,6 +37,10 @@ from python.database.connection import (
     test_database_connection,
 )
 
+from apps.sql_dashboard.components.theme import (
+    apply_erg_theme,
+)
+
 
 # =============================================================================
 # Page Configuration
@@ -48,6 +52,13 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+
+# =============================================================================
+# Theme
+# =============================================================================
+
+apply_erg_theme()
 
 
 # =============================================================================
